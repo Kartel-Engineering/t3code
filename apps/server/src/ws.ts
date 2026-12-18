@@ -155,6 +155,7 @@ import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
 import * as ServerConfig from "./config.ts";
+import { readVaultConfig } from "./vault/VaultClient.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as HomeWidgets from "./homeWidgets.ts";
 import * as Keybindings from "./keybindings.ts";
@@ -2336,6 +2337,7 @@ export const layerServerConfigWsRpc = (options: {
           currentSettings,
           settingsClient,
         );
+        const vault = canManageProviders ? readVaultConfig(process.env) : undefined;
         const discovery = yield* resolveOpenDiscoveryForConfig({
           editors: loadOptions.deferOpenDiscovery
             ? Effect.succeed([])
@@ -2422,6 +2424,7 @@ export const layerServerConfigWsRpc = (options: {
           threadFindProgressive: true,
           threadFindServerSkills: true,
           secretProviderSettings: true,
+          ...(vault === undefined ? {} : { vaultUrl: vault.origin }),
           secretReferences: true,
           secretRequestReferences: true,
           pastedSecretFiles: true,

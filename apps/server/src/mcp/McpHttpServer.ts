@@ -88,6 +88,9 @@ import { EnvironmentToolkit } from "./toolkits/environment/tools.ts";
 import * as EnvironmentHandlers from "./toolkits/environment/handlers.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 import * as ThemeHandlers from "./toolkits/theme/handlers.ts";
+import * as VaultClient from "../vault/VaultClient.ts";
+import * as VaultHandlers from "./toolkits/vault/handlers.ts";
+import { VaultToolkit } from "./toolkits/vault/tools.ts";
 import { HomeWidgetToolkit } from "./toolkits/homeWidgets/tools.ts";
 import * as HomeWidgetHandlers from "./toolkits/homeWidgets/handlers.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
@@ -1653,6 +1656,17 @@ const layerThemeToolkit = servedToolkitRegistration(ThemeToolkit, ThemeHandlers.
   Layer.provide(ThreadCommandExecutor.layer),
 );
 
+const layerVaultToolkit = Layer.unwrap(
+  Effect.sync(() => {
+    const config = VaultClient.readVaultConfig(process.env);
+    return config === undefined
+      ? Layer.empty
+      : servedToolkitRegistration(VaultToolkit, VaultHandlers.layer).pipe(
+          Layer.provide(VaultClient.layer(config)),
+        );
+  }),
+);
+
 // Only the unreleased Nitro app can place these widgets, so agents see the tools behind a flag.
 const layerHomeWidgetToolkit = Layer.unwrap(
   Effect.map(Effect.serviceOption(FeatureFlags.FeatureFlags), (flags) =>
@@ -1748,6 +1762,7 @@ export const layerTools = Layer.mergeAll(
   layerFeedbackToolkit,
   layerEnvironmentToolkit,
   layerThemeToolkit,
+  layerVaultToolkit,
   layerHomeWidgetToolkit,
   layerPreviewControlsRegistration,
   layerWorktreeToolkitRegistration,

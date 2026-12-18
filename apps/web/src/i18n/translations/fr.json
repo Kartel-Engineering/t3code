@@ -23880,5 +23880,9 @@
   "db7510b9fd01d062": "Remplacements",
   "4b0d04596075e4c8": "Chaque dépôt utilise le compte par défaut. Ajoutez un remplacement pour utiliser un autre identifiant pour un propriétaire ou un dépôt.",
   "1c62629150f90c20": "Tous les dépôts de ce propriétaire",
-  "d474542c17ada902": "Ajouter un remplacement"
+  "d474542c17ada902": "Ajouter un remplacement",
+  "ea38c152d8fff1c8": "Vault key lookup",
+  "032645192f333e51": "Vault tool request",
+  "042b498c58dc4402": "Vault",
+  "ea69c6f8c447909f": "Open access matrix"
 }
