@@ -6,7 +6,7 @@ Vault is an opt-in integration for approved commands. A linked T3 Code machine c
 
 Use a dedicated account or container on a trusted host. Approve only tools you trust with every supported argument. Tools have the Vault process's OS access. Use a trusted executable and working directory that agents cannot modify.
 
-Vault supplies only the selected variables. If the tool needs a runtime path or home directory, use an operator-controlled wrapper that supplies fixed values. Whole-tool approval lets that tool read and transmit the selected values, including through its exit status.
+Vault supplies selected variables only if the tool lists them in `secretVariables`. If the tool needs a custom runtime path or home directory, use an operator-controlled wrapper with fixed values. Whole-tool approval gives the tool access to the selected values for every supported command.
 
 1. Put a 32-byte random key in a private file. Set `VAULT_KEY_FILE` to its absolute path. Keep a separate copy for recovery.
 2. Give the operator and each machine a distinct high-entropy token. Use the SHA-256 digest of each token in the private inventory JSON.
@@ -21,7 +21,11 @@ Vault supplies only the selected variables. If the tool needs a runtime path or 
     "<machine token SHA-256>": "Deploy VPS"
   },
   "tools": {
-    "wrangler": { "path": "/trusted/bin/wrangler", "cwd": "/trusted/site" }
+    "wrangler": {
+      "path": "/trusted/bin/wrangler",
+      "cwd": "/trusted/site",
+      "secretVariables": ["CLOUDFLARE_API_TOKEN"]
+    }
   },
   "items": {
     "Website/Production/CLOUDFLARE_API_TOKEN": "<secret value>"
@@ -39,17 +43,23 @@ node scripts/vault/service.ts serve /private/inventory.sealed /private/receipts.
 
 Keep the sealed inventory, its key, and the receipt database together in your backup plan. Keep the backup key separately protected. To revoke a machine token, remove its digest and restart Vault with the new sealed inventory. Keep the receipt database when you restart or rotate inventory. To rotate a key value, update the sealed inventory and restart the service.
 
+When you upgrade an existing inventory, add `secretVariables` to each tool before you seal the file again.
+
 ## Connect T3 Code
 
 Set `T3CODE_VAULT_URL` to the service origin in the T3 Code server process. Set `T3CODE_VAULT_TOKEN_FILE` to a private file with the machine token. Restart the T3 Code server. Only configured servers advertise `vault_list` and `vault_run`.
 
-Vault trusts the holder of the machine token to assert the thread ID. T3 Code verifies that ID for MCP calls. A full-access agent that runs as the T3 Code server's OS user can read a mode-0600 token file. That makes the agent a machine-level caller with access to that machine's thread grants.
+The T3 Code MCP handler gets the thread ID from the authenticated invocation. Vault trusts the machine token to carry that ID. A full-access agent under the T3 Code server's OS account can access that token and act as the machine.
 
-Use synthetic credentials on shared-account installations. Before you enroll real credentials, isolate the machine token from agent shells and processes with an OS account boundary or sandbox.
+Use synthetic credentials on shared-account installations. Real credentials require a separate OS account or sandbox that keeps the machine token and broker process outside agent access. The linked machine and Vault runner need separate isolation checks.
 
 Open **Settings → Secrets → Vault → Open access matrix**. Sign in to Vault with user name `vault` and the operator token. New machines start on **Ask first**. Set the tier for each machine. Select **Save** to apply the change.
 
-Ask an agent in a live full-access thread to use an approved tool with a key or set. Review the machine, thread, tool and keys in Vault. Select **Allow for thread** or **Deny**. The agent retries with the same request ID. A retry after an uncertain response returns the recorded status. If no outcome is known, verify the action before you request another run.
+Ask an agent in a live full-access thread to use an approved tool with a key or set. Review the machine, thread, tool and keys in Vault. Select **Allow for thread** or **Deny**. The agent retries with the same request ID.
+
+If Vault reports `busy`, retry the same request when capacity frees up. `capacity_exhausted` means Vault reached a receipt limit. Keep existing receipts to preserve replay protection and contact the operator.
+
+`unavailable` means T3 Code could not send the request. `failed_to_start` means Vault could not launch the tool. If Vault reports `outcome_unknown`, retry with the same request ID to retrieve its receipt. Verify the action before you use a new request ID.
 
 A tier change clears grants and pending requests for that machine. Pending requests expire after five minutes. Thread grants expire when Vault restarts or after eight hours. A tier change does not stop a process that already started.
 

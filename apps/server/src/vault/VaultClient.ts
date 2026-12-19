@@ -14,7 +14,10 @@ const Names = Schema.Array(Name).check(Schema.isMaxLength(256));
 
 export const VaultListInput = Schema.Struct({ query: Schema.optionalKey(Text) });
 export const VaultRunInput = Schema.Struct({
-  requestId: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  requestId: TrimmedNonEmptyString.check(
+    Schema.isMaxLength(128),
+    Schema.isPattern(/^[^\p{Cc}\p{Bidi_Control}]+$/u),
+  ),
   tool: Name,
   args: Schema.Array(Schema.String.check(Schema.isMaxLength(1024))).check(Schema.isMaxLength(24)),
   keys: Schema.optionalKey(Schema.Array(Name).check(Schema.isMinLength(1), Schema.isMaxLength(32))),
@@ -29,6 +32,7 @@ export const VaultRunResult = Schema.Union([
     status: Schema.Literals([
       "approval_required",
       "busy",
+      "capacity_exhausted",
       "denied",
       "failed_to_start",
       "outcome_unknown",

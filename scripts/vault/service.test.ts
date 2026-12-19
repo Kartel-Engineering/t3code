@@ -12,6 +12,9 @@ test("matrix policy, approval scope, and durable request claims", async () => {
   const testHome = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "vault-test-"));
   const state = NodePath.join(testHome, "state.sqlite");
   let db = new NodeSqlite.DatabaseSync(state);
+  db.exec(
+    "CREATE TABLE receipts (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL, code INTEGER)",
+  );
   const digest = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
   const machine = "studio-mac-fixture".repeat(2);
   const otherMachine = "deploy-vps-fixture".repeat(2);
@@ -22,8 +25,15 @@ test("matrix policy, approval scope, and durable request claims", async () => {
     origin,
     adminDigest: digest(admin),
     machines: { [digest(machine)]: "Studio Mac", [digest(otherMachine)]: "Deploy VPS" },
-    tools: { verify: { path: process.execPath, cwd: testHome } },
-    items: { "Website/Production/SITE_TOKEN": marker },
+    tools: {
+      verify: { path: process.execPath, cwd: testHome, secretVariables: ["SITE_TOKEN"] },
+      missing: {
+        path: NodePath.join(testHome, "missing"),
+        cwd: testHome,
+        secretVariables: ["SITE_TOKEN"],
+      },
+    },
+    items: { "Website/Production/SITE_TOKEN": marker, OTHER_TOKEN: "synthetic-other" },
     sets: { Production: ["Website/Production/SITE_TOKEN"] },
   };
   const configBlob = seal(Buffer.from(JSON.stringify(config)), NodeCrypto.randomBytes(32));
@@ -62,9 +72,14 @@ test("matrix policy, approval scope, and durable request claims", async () => {
       redirect: "manual",
     });
   const matrix = async () => (await fetch(url, { headers: adminHeaders })).text();
+  const approvalNonce = async () => {
+    const nonce = (await matrix()).match(/name="nonce" value="([a-f0-9]+)"/)?.[1];
+    if (nonce === undefined) throw new Error("No request card");
+    return nonce;
+  };
   const run = {
-    requestId: "deploy",
-    threadId: "thread-a",
+    requestId: "run:deploy",
+    threadId: "thread:delegated-task:example%3Afixture",
     tool: "verify",
     set: "Production",
     args: [
@@ -78,17 +93,43 @@ test("matrix policy, approval scope, and durable request claims", async () => {
     const list = await (await agent("/v1/list", {})).text();
     NodeAssert.equal(list.includes(marker), false);
     NodeAssert.match(list, /Website\/Production\/SITE_TOKEN/);
+    const machineId = digest(machine);
+    const stale = { ...run, requestId: "run:stale" };
+    NodeAssert.deepEqual(await (await agent("/v1/run", stale)).json(), {
+      status: "approval_required",
+    });
+    const staleNonce = await approvalNonce();
+    NodeAssert.equal((await adminPost("/tier", { machine: machineId, tier: "names" })).status, 303);
+    NodeAssert.equal((await adminPost("/tier", { machine: machineId, tier: "ask" })).status, 303);
+    const replacement = { ...stale, tool: "missing" };
+    NodeAssert.deepEqual(await (await agent("/v1/run", replacement)).json(), {
+      status: "approval_required",
+    });
+    NodeAssert.equal(
+      (await adminPost("/approval", { nonce: staleNonce, answer: "allow" })).status,
+      409,
+    );
+    const replacementNonce = await approvalNonce();
+    NodeAssert.notEqual(replacementNonce, staleNonce);
+    NodeAssert.equal(
+      (await adminPost("/approval", { nonce: replacementNonce, answer: "deny" })).status,
+      303,
+    );
+    NodeAssert.deepEqual(await (await agent("/v1/run", replacement)).json(), { status: "denied" });
+    NodeAssert.deepEqual(
+      await (await agent("/v1/run", { ...run, set: undefined, keys: ["OTHER_TOKEN"] })).json(),
+      { status: "denied" },
+    );
     NodeAssert.deepEqual(await (await agent("/v1/run", run)).json(), {
       status: "approval_required",
     });
-    const id = (await matrix()).match(/name="id" value="([a-f0-9]+)"/)?.[1];
-    if (id === undefined) throw new Error("No request card");
+    const nonce = await approvalNonce();
     await NodeAssert.rejects(NodeFSP.access(target));
     NodeAssert.equal(
-      (await adminPost("/approval", { id, answer: "allow" }, "https://other.example")).status,
+      (await adminPost("/approval", { nonce, answer: "allow" }, "https://other.example")).status,
       403,
     );
-    NodeAssert.equal((await adminPost("/approval", { id, answer: "allow" })).status, 303);
+    NodeAssert.equal((await adminPost("/approval", { nonce, answer: "allow" })).status, 303);
     NodeAssert.deepEqual(await (await agent("/v1/run", run)).json(), {
       status: "completed",
       exitCode: 0,
@@ -98,6 +139,12 @@ test("matrix policy, approval scope, and durable request claims", async () => {
       exitCode: 0,
     });
     NodeAssert.equal(await NodeFSP.readFile(target, "utf8"), marker + "\n");
+    NodeAssert.deepEqual(
+      await (
+        await agent("/v1/run", { ...run, requestId: "run:reuse", args: ["-e", "process.exit(5)"] })
+      ).json(),
+      { status: "completed", exitCode: 5 },
+    );
     NodeAssert.deepEqual(await (await agent("/v1/run", { ...run, args: [] })).json(), {
       status: "denied",
     });
@@ -107,7 +154,6 @@ test("matrix policy, approval scope, and durable request claims", async () => {
     NodeAssert.deepEqual(await (await agent("/v1/run", run, otherMachine)).json(), {
       status: "approval_required",
     });
-    const machineId = digest(machine);
     NodeAssert.equal((await adminPost("/tier", { machine: machineId, tier: "names" })).status, 303);
     NodeAssert.deepEqual(await (await agent("/v1/run", run)).json(), { status: "denied" });
     NodeAssert.equal(
@@ -116,9 +162,23 @@ test("matrix policy, approval scope, and durable request claims", async () => {
     );
     NodeAssert.deepEqual(await (await agent("/v1/list", {})).json(), { status: "denied" });
     NodeAssert.equal((await adminPost("/tier", { machine: machineId, tier: "ask" })).status, 303);
-    NodeAssert.deepEqual(await (await agent("/v1/run", { ...run, requestId: "again" })).json(), {
-      status: "approval_required",
+    for (let index = 0; index < 16; index += 1) {
+      NodeAssert.deepEqual(
+        await (await agent("/v1/run", { ...run, requestId: `pending:${index}` })).json(),
+        { status: "approval_required" },
+      );
+    }
+    NodeAssert.deepEqual(await (await agent("/v1/run", { ...run, requestId: "over-cap" })).json(), {
+      status: "busy",
     });
+    NodeAssert.deepEqual(
+      await (
+        await agent("/v1/run", { ...run, requestId: "same-machine-cap" }, otherMachine)
+      ).json(),
+      {
+        status: "approval_required",
+      },
+    );
     await close();
     db.close();
     db = new NodeSqlite.DatabaseSync(state);
@@ -138,6 +198,25 @@ test("matrix policy, approval scope, and durable request claims", async () => {
       },
     );
     NodeAssert.equal(await NodeFSP.readFile(target, "utf8"), (marker + "\n").repeat(2));
+    const missing = { ...run, requestId: "run:missing", tool: "missing" };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      NodeAssert.deepEqual(await (await agent("/v1/run", missing)).json(), {
+        status: "failed_to_start",
+      });
+    }
+    db.prepare(
+      `WITH RECURSIVE fixture(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM fixture WHERE n < 4096)
+       INSERT INTO receipts(id, fingerprint, status, machine)
+       SELECT 'fixture/' || n, 'synthetic', 'denied', ? FROM fixture`,
+    ).run(machineId);
+    NodeAssert.deepEqual(
+      await (await agent("/v1/run", { ...run, requestId: "receipt-limit" })).json(),
+      { status: "capacity_exhausted" },
+    );
+    NodeAssert.deepEqual(await (await agent("/v1/run", run)).json(), {
+      status: "completed",
+      exitCode: 0,
+    });
   } finally {
     await close();
     db.close();

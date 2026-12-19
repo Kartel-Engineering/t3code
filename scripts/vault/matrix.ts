@@ -18,7 +18,7 @@ const html = (value: string) =>
 export function renderMatrix(
   machines: ReadonlyArray<{ id: string; label: string; tier: Tier }>,
   requests: ReadonlyArray<{
-    id: string;
+    nonce: string;
     label: string;
     thread: string;
     tool: string;
@@ -41,6 +41,7 @@ label{display:grid;min-height:2.75rem;min-width:2rem;place-items:center;cursor:p
 td:has(input:checked){background:color-mix(in srgb,Highlight 16%,Canvas)}
 button{cursor:pointer;padding:.375rem .75rem;font:inherit}
 li{margin-bottom:1rem}
+code{overflow-wrap:anywhere}
 .notice{margin-top:1rem}
 </style>
 <main>
@@ -72,7 +73,7 @@ ${
           (entry) => `<li>
 <p><strong>${html(entry.label)}</strong> requests ${html(entry.tool)} · all commands<br>
 Thread <code>${html(entry.thread)}</code><br>Keys ${entry.keys.map(html).join(", ")}</p>
-<form method="post" action="/approval"><input type="hidden" name="id" value="${html(entry.id)}">
+<form method="post" action="/approval"><input type="hidden" name="nonce" value="${html(entry.nonce)}">
 <button name="answer" value="allow">Allow for thread</button>
 <button name="answer" value="deny">Deny</button></form></li>`,
         )

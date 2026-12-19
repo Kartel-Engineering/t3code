@@ -8,7 +8,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeTimers from "node:timers";
 import { renderMatrix, tiers, type Tier } from "./matrix.ts";
 
-type Tool = { path: string; cwd: string };
+type Tool = { path: string; cwd: string; secretVariables: string[] };
 type Config = {
   origin: string;
   adminDigest: string;
@@ -19,6 +19,7 @@ type Config = {
 };
 type Run = {
   id: string;
+  nonce: string;
   machine: string;
   thread: string;
   tool: string;
@@ -28,16 +29,33 @@ type Run = {
   expires: number;
 };
 type Receipt = { fingerprint: string; status: string; code: number | null };
+type Execution =
+  | { status: "completed"; exitCode: number }
+  | { status: "failed_to_start" | "outcome_unknown" };
 
 const digest = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const hexDigest = /^[0-9a-f]{64}$/;
 const tokenFormat = /^[A-Za-z0-9_-]{32,128}$/;
-const maxBody = 32 * 1024;
+const maxBody = 192 * 1024;
 const requestLifetime = 5 * 60 * 1000;
 const grantLifetime = 8 * 60 * 60 * 1000;
+const posix = process.platform !== "win32";
 const name = (value: unknown): value is string =>
-  typeof value === "string" && value.length <= 200 && /^[A-Za-z0-9_./ -]+$/.test(value);
+  typeof value === "string" &&
+  value === value.trim() &&
+  value.length <= 200 &&
+  /^[A-Za-z0-9_./ -]+$/.test(value);
+const identifier = (value: unknown, max: number): value is string =>
+  typeof value === "string" &&
+  value.length > 0 &&
+  value.length <= max &&
+  value === value.trim() &&
+  value.isWellFormed() &&
+  !/[\p{Cc}\p{Bidi_Control}]/u.test(value);
 const variable = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+const variableName = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const runtimeVariable =
+  /^(?:PATH$|HOME$|LD_|DYLD_|GLIBC_TUNABLES$|GCONV_PATH$|BASH_ENV$|ENV$|NODE_OPTIONS$|NODE_PATH$)/i;
 
 function privateFile(path: string) {
   const fd = NodeFS.openSync(
@@ -81,7 +99,9 @@ function configOrigin(value: string) {
 
 function validatedConfig(config: Config) {
   configOrigin(config.origin);
-  if (!hexDigest.test(config.adminDigest)) throw new Error("Vault admin digest is invalid.");
+  if (typeof config.adminDigest !== "string" || !hexDigest.test(config.adminDigest)) {
+    throw new Error("Vault admin digest is invalid.");
+  }
   const machines = new Map(Object.entries(config.machines));
   const tools = new Map(Object.entries(config.tools));
   const items = new Map(Object.entries(config.items));
@@ -97,7 +117,7 @@ function validatedConfig(config: Config) {
   for (const [id, value] of items) {
     if (
       !name(id) ||
-      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(variable(id)) ||
+      !variableName.test(variable(id)) ||
       typeof value !== "string" ||
       value.includes("\0") ||
       value.length > 16_384
@@ -118,8 +138,17 @@ function validatedConfig(config: Config) {
     }
   }
   for (const [id, tool] of tools) {
-    if (!name(id) || !NodePath.isAbsolute(tool.path) || !NodePath.isAbsolute(tool.cwd)) {
-      throw new Error("Vault tools require absolute executable and working directory paths.");
+    if (
+      !name(id) ||
+      !NodePath.isAbsolute(tool.path) ||
+      !NodePath.isAbsolute(tool.cwd) ||
+      !Array.isArray(tool.secretVariables) ||
+      tool.secretVariables.length > 256 ||
+      tool.secretVariables.some(
+        (key) => typeof key !== "string" || !variableName.test(key) || runtimeVariable.test(key),
+      )
+    ) {
+      throw new Error("Vault tools require absolute paths and an allowed secret variable list.");
     }
   }
   return { machines, tools, items, sets };
@@ -128,11 +157,15 @@ function validatedConfig(config: Config) {
 async function body(request: NodeHttp.IncomingMessage) {
   let length = 0;
   const chunks: Buffer[] = [];
-  for await (const chunk of request) {
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    length += bytes.length;
-    if (length > maxBody) throw new Error("Vault request body exceeded its limit.");
-    chunks.push(bytes);
+  try {
+    for await (const chunk of request) {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      length += bytes.length;
+      if (length > maxBody) return;
+      chunks.push(bytes);
+    }
+  } catch {
+    return;
   }
   return Buffer.concat(chunks).toString("utf8");
 }
@@ -143,22 +176,60 @@ function json(response: NodeHttp.ServerResponse, value: object, code = 200) {
 }
 
 function execute(tool: Tool, args: string[], env: Record<string, string>) {
-  return new Promise<number | null>((resolve) => {
-    const child = NodeChildProcess.spawn(tool.path, args, {
-      shell: false,
-      cwd: tool.cwd,
-      env,
-      stdio: "ignore",
-      windowsHide: true,
-    });
+  return new Promise<Execution>((resolve) => {
+    let child: NodeChildProcess.ChildProcess;
+    try {
+      child = NodeChildProcess.spawn(tool.path, args, {
+        shell: false,
+        cwd: tool.cwd,
+        env,
+        stdio: "ignore",
+        detached: posix,
+        windowsHide: true,
+      });
+    } catch {
+      resolve({ status: "failed_to_start" });
+      return;
+    }
+    // ponytail: a POSIX process group covers ordinary descendants. Use an isolated
+    // worker scope for tools that create independent sessions.
+    const stop = () => {
+      if (child.pid === undefined) return true;
+      try {
+        if (posix) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+        return true;
+      } catch (cause) {
+        return (cause as NodeJS.ErrnoException).code === "ESRCH";
+      }
+    };
     // oxlint-disable-next-line effecttsgo/global-timers -- The standalone runner has no Effect runtime.
-    const timeout = NodeTimers.setTimeout(() => child.kill("SIGKILL"), 10_000);
-    child.once("error", () => resolve(null));
+    const timeout = NodeTimers.setTimeout(stop, 10_000);
+    child.on("error", () => {
+      if (child.pid === undefined) {
+        NodeTimers.clearTimeout(timeout);
+        resolve({ status: "failed_to_start" });
+      }
+    });
     child.once("close", (code) => {
       NodeTimers.clearTimeout(timeout);
-      resolve(code);
+      const stopped = !posix || stop();
+      resolve(
+        code === null || !stopped
+          ? { status: "outcome_unknown" }
+          : { status: "completed", exitCode: code },
+      );
     });
   });
+}
+
+function full(cache: ReadonlyMap<string, Run>, machine: string, perMachine: number) {
+  if (cache.size >= 256) return true;
+  let count = 0;
+  for (const entry of cache.values()) {
+    if (entry.machine === machine && ++count >= perMachine) return true;
+  }
+  return false;
 }
 
 export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
@@ -167,17 +238,32 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS machine_tiers (machine TEXT PRIMARY KEY, tier TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS receipts (
-      id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL, code INTEGER
+      id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL, code INTEGER, machine TEXT
     );
   `);
+  if (
+    !db
+      .prepare("PRAGMA table_info(receipts)")
+      .all()
+      .some((column) => column.name === "machine")
+  ) {
+    db.exec("ALTER TABLE receipts ADD COLUMN machine TEXT");
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS receipts_machine ON receipts(machine)");
   const tierAt = db.prepare("SELECT tier FROM machine_tiers WHERE machine = ?");
   const getReceipt = db.prepare("SELECT fingerprint,status,code FROM receipts WHERE id = ?");
+  // Keep all prior claims. Both ceilings apply in the same statement as the new claim.
   const putReceipt = db.prepare(
-    "INSERT INTO receipts(id,fingerprint,status,code) VALUES(?,?,?,NULL)",
+    `INSERT INTO receipts(id,fingerprint,status,machine)
+     SELECT ?,?,?,?
+     WHERE (SELECT COUNT(*) FROM receipts WHERE machine = ?) < 4096
+       AND (SELECT COUNT(*) FROM receipts) < 65536`,
   );
   const updateReceipt = db.prepare("UPDATE receipts SET status = ?, code = ? WHERE id = ?");
   const pending = new Map<string, Run>();
   const grants = new Map<string, Run>();
+  const running = new Map<string, number>();
+  let runningTotal = 0;
   const tier = (id: string) => (tierAt.get(id)?.tier ?? "ask") as Tier;
 
   function prune() {
@@ -188,6 +274,7 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
   }
 
   async function run(machine: string, input: unknown, response: NodeHttp.ServerResponse) {
+    prune();
     const access = tier(machine);
     const denied = () => json(response, { status: "denied" });
     if (access !== "ask" && access !== "auto") return denied();
@@ -195,8 +282,8 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
     const { tool, keys, set, args, requestId, threadId } = input as Record<string, unknown>;
     if (
       !name(tool) ||
-      !name(threadId) ||
-      !name(requestId) ||
+      !identifier(threadId, 4096) ||
+      !identifier(requestId, 128) ||
       (keys === undefined) === (set === undefined) ||
       !Array.isArray(args) ||
       args.length > 24 ||
@@ -211,7 +298,10 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
       !Array.isArray(selected) ||
       selected.length < 1 ||
       selected.length > 32 ||
-      !selected.every((key): key is string => name(key) && items.has(key)) ||
+      !selected.every(
+        (key): key is string =>
+          name(key) && items.has(key) && approved.secretVariables.includes(variable(key)),
+      ) ||
       new Set(selected.map(variable)).size !== selected.length
     )
       return denied();
@@ -229,31 +319,46 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
       });
     }
 
-    const entry = {
-      id,
-      machine,
-      thread: threadId,
-      tool,
-      keys: canonical,
-      fingerprint,
-      grant,
-      expires: performance.now() + requestLifetime,
-    };
     const request = pending.get(id);
     if (request !== undefined && request.fingerprint !== fingerprint) return denied();
     if (access === "ask" && !grants.has(grant)) {
-      if (pending.size >= 256 && request === undefined) return denied();
-      pending.set(id, request ?? entry);
+      if (request === undefined) {
+        if (full(pending, machine, 16)) return json(response, { status: "busy" });
+        pending.set(id, {
+          id,
+          nonce: NodeCrypto.randomBytes(16).toString("hex"),
+          machine,
+          thread: threadId,
+          tool,
+          keys: canonical,
+          fingerprint,
+          grant,
+          expires: performance.now() + requestLifetime,
+        });
+      }
       return json(response, { status: "approval_required" });
     }
-    pending.delete(id);
-    // Commit the claim before spawn. A crash leaves outcome_unknown for every future replay.
-    putReceipt.run(id, fingerprint, "outcome_unknown");
+    const active = running.get(machine) ?? 0;
+    if (active >= 2 || runningTotal >= 8) return json(response, { status: "busy" });
     const env = Object.fromEntries(canonical.map((key) => [variable(key), items.get(key)!]));
-    const code = await execute(approved, args, env);
-    const status = code === null ? "outcome_unknown" : "completed";
-    updateReceipt.run(status, code, id);
-    return json(response, { status, ...(code === null ? {} : { exitCode: code }) });
+    if (posix) env.PATH = "/usr/bin:/bin";
+    // Commit the claim before spawn. A crash leaves outcome_unknown for every future replay.
+    if (putReceipt.run(id, fingerprint, "outcome_unknown", machine, machine).changes === 0) {
+      return json(response, { status: "capacity_exhausted" });
+    }
+    pending.delete(id);
+    runningTotal += 1;
+    running.set(machine, active + 1);
+    try {
+      const result = await execute(approved, args, env);
+      updateReceipt.run(result.status, "exitCode" in result ? result.exitCode : null, id);
+      return json(response, result);
+    } finally {
+      runningTotal -= 1;
+      const remaining = (running.get(machine) ?? 1) - 1;
+      if (remaining === 0) running.delete(machine);
+      else running.set(machine, remaining);
+    }
   }
 
   return NodeHttp.createServer(
@@ -266,7 +371,6 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
       );
       const handle = async () => {
-        prune();
         const credential = request.headers.authorization ?? "";
         if (request.url === "/v1/list" || request.url === "/v1/run") {
           const token = credential.startsWith("Bearer ") ? credential.slice(7) : "";
@@ -284,7 +388,14 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
           ) {
             return json(response, { status: "denied" });
           }
-          const input: unknown = JSON.parse(await body(request));
+          const payload = await body(request);
+          if (payload === undefined) return json(response, { status: "denied" }, 400);
+          let input: unknown;
+          try {
+            input = JSON.parse(payload);
+          } catch {
+            return json(response, { status: "denied" }, 400);
+          }
           if (request.url === "/v1/run") return run(machine, input, response);
           const query =
             input !== null && typeof input === "object" && "query" in input ? input.query : "";
@@ -317,6 +428,7 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
           return json(response, { status: "denied" }, 401);
         }
         if (request.method === "GET" && request.url === "/") {
+          prune();
           response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
           return response.end(
             renderMatrix(
@@ -330,7 +442,10 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
         if (request.method !== "POST" || request.headers.origin !== origin) {
           return json(response, { status: "denied" }, 403);
         }
-        const params = new URLSearchParams(await body(request));
+        const payload = await body(request);
+        if (payload === undefined) return json(response, { status: "denied" }, 400);
+        const params = new URLSearchParams(payload);
+        prune();
         if (request.url === "/tier") {
           const machine = params.get("machine") ?? "";
           const next = params.get("tier") ?? "";
@@ -345,8 +460,8 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
             }
           }
         } else if (request.url === "/approval") {
-          const id = params.get("id") ?? "";
-          const entry = pending.get(id);
+          const nonce = params.get("nonce");
+          const entry = [...pending.values()].find((run) => run.nonce === nonce);
           const answer = params.get("answer");
           if (
             entry === undefined ||
@@ -358,12 +473,16 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
             return json(response, { status: "denied" }, 409);
           }
           if (answer === "allow") {
-            if (grants.size >= 256 && !grants.has(entry.grant))
-              return json(response, { status: "denied" }, 409);
+            if (full(grants, entry.machine, 32)) return json(response, { status: "busy" }, 409);
             grants.set(entry.grant, { ...entry, expires: performance.now() + grantLifetime });
           } else {
-            pending.delete(id);
-            putReceipt.run(id, entry.fingerprint, "denied");
+            if (
+              putReceipt.run(entry.id, entry.fingerprint, "denied", entry.machine, entry.machine)
+                .changes === 0
+            ) {
+              return json(response, { status: "capacity_exhausted" }, 409);
+            }
+            pending.delete(entry.id);
           }
         } else {
           return json(response, { status: "denied" }, 405);
@@ -372,7 +491,7 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
       };
       void handle().catch(() => {
         if (response.headersSent) response.destroy();
-        else json(response, { status: "denied" }, 400);
+        else json(response, { status: "outcome_unknown" }, 500);
       });
     },
   );
