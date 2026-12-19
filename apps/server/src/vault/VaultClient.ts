@@ -122,7 +122,7 @@ const make = (config: NonNullable<ReturnType<typeof readVaultConfig>>) => {
     if (!response.ok || response.body === null) {
       await response.body?.cancel().catch(() => undefined);
       if (response.status === 401 || response.status === 403) {
-        return Schema.decodeUnknownSync(schema)({ status: "denied" });
+        return Schema.decodeSync(schema)({ status: "denied" });
       }
       throw new VaultOutcomeUnknown();
     }
@@ -144,31 +144,27 @@ const make = (config: NonNullable<ReturnType<typeof readVaultConfig>>) => {
       new TextDecoder().decode(buffer.subarray(0, offset)),
     );
   };
-  const request = <S extends Schema.ConstraintDecoder<unknown>>(
-    path: "/v1/list" | "/v1/run",
-    input: unknown,
-    schema: S,
-  ) =>
-    Effect.gen(function* () {
-      const token = yield* Effect.tryPromise({
-        try: () => readToken(config.tokenFile),
-        catch: () => new VaultUnavailable(),
-      });
-      return yield* Effect.tryPromise({
-        try: (signal) => readResponse(path, input, schema, token, signal),
-        // A request that reached the broker can already have started the tool.
-        catch: () => new VaultOutcomeUnknown(),
-      });
+  const request = Effect.fn("VaultClient.request")(function* <
+    S extends Schema.ConstraintDecoder<unknown>,
+    E extends VaultUnavailable | VaultOutcomeUnknown,
+  >(path: "/v1/list" | "/v1/run", input: unknown, schema: S, onDispatchFailure: () => E) {
+    const token = yield* Effect.tryPromise({
+      try: () => readToken(config.tokenFile),
+      catch: () => new VaultUnavailable(),
     });
+    return yield* Effect.tryPromise({
+      try: (signal) => readResponse(path, input, schema, token, signal),
+      // A request that reached the broker can already have started the tool.
+      catch: onDispatchFailure,
+    });
+  });
 
   return VaultClient.of({
     list: Effect.fn("VaultClient.list")((input: typeof VaultListInput.Type) =>
-      request("/v1/list", input, VaultListResult).pipe(
-        Effect.mapError(() => new VaultUnavailable()),
-      ),
+      request("/v1/list", input, VaultListResult, () => new VaultUnavailable()),
     ),
     run: Effect.fn("VaultClient.run")((input: typeof VaultRunInput.Type & { threadId: string }) =>
-      request("/v1/run", input, VaultRunResult).pipe(
+      request("/v1/run", input, VaultRunResult, () => new VaultOutcomeUnknown()).pipe(
         Effect.catchTags({
           VaultUnavailable: () => Effect.succeed({ status: "unavailable" as const }),
           VaultOutcomeUnknown: () => Effect.succeed({ status: "outcome_unknown" as const }),

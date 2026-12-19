@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import -- The self-hosted Vault service runs with Node alone.
+// oxlint-disable effecttsgo/node-builtin-import, t3code/no-global-process-runtime -- The self-hosted Vault service runs with Node alone.
 import * as NodeCrypto from "node:crypto";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
