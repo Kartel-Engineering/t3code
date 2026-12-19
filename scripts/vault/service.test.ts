@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch -- Test the standalone Node service over real HTTP.
 import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -9,6 +10,13 @@ import { test } from "vite-plus/test";
 import { createVault, seal } from "./service.ts";
 
 test("matrix policy, approval scope, and durable request claims", async () => {
+  const unsupervised = NodeChildProcess.spawnSync(
+    process.execPath,
+    [NodePath.join(import.meta.dirname, "service.ts"), "serve"],
+    { encoding: "utf8", env: {} },
+  );
+  NodeAssert.equal(unsupervised.status, 1);
+  NodeAssert.match(unsupervised.stderr, /container init in a private Linux PID namespace/);
   const testHome = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "vault-test-"));
   const state = NodePath.join(testHome, "state.sqlite");
   let db = new NodeSqlite.DatabaseSync(state);
@@ -19,6 +27,7 @@ test("matrix policy, approval scope, and durable request claims", async () => {
   const machine = "studio-mac-fixture".repeat(2);
   const otherMachine = "deploy-vps-fixture".repeat(2);
   const admin = "vault-admin-fixture".repeat(2);
+  const machineId = digest(machine);
   const marker = "synthetic-credential";
   const origin = "http://127.0.0.1";
   const config = {
@@ -38,6 +47,25 @@ test("matrix policy, approval scope, and durable request claims", async () => {
   };
   const configBlob = seal(Buffer.from(JSON.stringify(config)), NodeCrypto.randomBytes(32));
   NodeAssert.equal(configBlob.includes(marker), false);
+  const run = {
+    requestId: "run:deploy",
+    threadId: "thread:delegated-task:example%3Afixture",
+    tool: "verify",
+    set: "Production",
+    args: [
+      "-e",
+      'require("node:fs").appendFileSync("runs", process.env.SITE_TOKEN + String.fromCharCode(10))',
+    ],
+  };
+  const legacy = { ...run, requestId: "run:legacy" };
+  const legacyKeys = config.sets.Production;
+  const legacyGrant = digest(JSON.stringify([machineId, legacy.threadId, legacy.tool, legacyKeys]));
+  db.prepare(
+    "INSERT INTO receipts(id, fingerprint, status, code) VALUES (?, ?, 'completed', 7)",
+  ).run(
+    digest(JSON.stringify([machineId, legacy.threadId, legacy.requestId])),
+    digest(JSON.stringify([legacyGrant, legacy.args])),
+  );
   let server = createVault(config, db);
   const start = async () => {
     await new Promise<void>((resolve, reject) => {
@@ -77,23 +105,12 @@ test("matrix policy, approval scope, and durable request claims", async () => {
     if (nonce === undefined) throw new Error("No request card");
     return nonce;
   };
-  const run = {
-    requestId: "run:deploy",
-    threadId: "thread:delegated-task:example%3Afixture",
-    tool: "verify",
-    set: "Production",
-    args: [
-      "-e",
-      'require("node:fs").appendFileSync("runs", process.env.SITE_TOKEN + String.fromCharCode(10))',
-    ],
-  };
   try {
     NodeAssert.equal((await agent("/v1/list", {}, "invalid")).status, 403);
     NodeAssert.match(await matrix(), /Machine access matrix/);
     const list = await (await agent("/v1/list", {})).text();
     NodeAssert.equal(list.includes(marker), false);
     NodeAssert.match(list, /Website\/Production\/SITE_TOKEN/);
-    const machineId = digest(machine);
     const stale = { ...run, requestId: "run:stale" };
     NodeAssert.deepEqual(await (await agent("/v1/run", stale)).json(), {
       status: "approval_required",
@@ -217,6 +234,32 @@ test("matrix policy, approval scope, and durable request claims", async () => {
       status: "completed",
       exitCode: 0,
     });
+    await close();
+    server = createVault(
+      {
+        ...config,
+        items: { OTHER_TOKEN: config.items.OTHER_TOKEN },
+        sets: { Production: ["OTHER_TOKEN"] },
+        tools: { verify: { ...config.tools.verify, secretVariables: ["OTHER_TOKEN"] } },
+      },
+      db,
+    );
+    url = await start();
+    NodeAssert.deepEqual(await (await agent("/v1/run", run)).json(), {
+      status: "completed",
+      exitCode: 0,
+    });
+    NodeAssert.deepEqual(await (await agent("/v1/run", { ...run, args: [] })).json(), {
+      status: "denied",
+    });
+    NodeAssert.deepEqual(await (await agent("/v1/run", legacy)).json(), {
+      status: "outcome_unknown",
+    });
+    NodeAssert.deepEqual(
+      await (await agent("/v1/run", { ...legacy, set: undefined, keys: legacyKeys })).json(),
+      { status: "completed", exitCode: 7 },
+    );
+    NodeAssert.equal(await NodeFSP.readFile(target, "utf8"), (marker + "\n").repeat(2));
   } finally {
     await close();
     db.close();

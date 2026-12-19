@@ -6,11 +6,13 @@ Vault is an opt-in integration for approved commands. A linked T3 Code machine c
 
 Use a dedicated account or container on a trusted host. Approve only tools you trust with every supported argument. Tools have the Vault process's OS access. Use a trusted executable and working directory that agents cannot modify.
 
+Run the Vault service in a private Linux PID namespace under a container init. For example, use rootless Podman with `--pid=private --init` and launch Node directly as the container command. The init reaps orphaned workers and exits after Vault exits. Linux then stops every process in that namespace.
+
 Vault supplies selected variables only if the tool lists them in `secretVariables`. If the tool needs a custom runtime path or home directory, use an operator-controlled wrapper with fixed values. Whole-tool approval gives the tool access to the selected values for every supported command.
 
 1. Put a 32-byte random key in a private file. Set `VAULT_KEY_FILE` to its absolute path. Keep a separate copy for recovery.
 2. Give the operator and each machine a distinct high-entropy token. Use the SHA-256 digest of each token in the private inventory JSON.
-3. Set `origin` to the HTTPS URL clients will use. Use an explicit reverse proxy to the service's loopback port. Keep both interfaces off the public internet. Local tests can use a literal IPv4 loopback URL.
+3. Set `origin` to the HTTPS URL clients will use. Run the reverse proxy in the same pod as Vault so it can reach Vault's loopback port. Keep both interfaces off the public internet. Local tests can use a literal IPv4 loopback URL.
 4. Put the inventory in a mode-0600 file outside the checkout. Seal it, then keep the plaintext input in your trusted credential store or remove it.
 
 ```json
@@ -59,7 +61,7 @@ Ask an agent in a live full-access thread to use an approved tool with a key or 
 
 If Vault reports `busy`, retry the same request when capacity frees up. `capacity_exhausted` means Vault reached a receipt limit. Keep existing receipts to preserve replay protection and contact the operator.
 
-`unavailable` means T3 Code could not send the request. `failed_to_start` means Vault could not launch the tool. If Vault reports `outcome_unknown`, retry with the same request ID to retrieve its receipt. Verify the action before you use a new request ID.
+`unavailable` means T3 Code could not send the request. `failed_to_start` means Vault could not launch the tool. If Vault reports `outcome_unknown`, retry with the same request ID to retrieve its receipt. A legacy receipt can have an uncertain outcome if its named set changed. Verify the action before you use a new request ID.
 
 A tier change clears grants and pending requests for that machine. Pending requests expire after five minutes. Thread grants expire when Vault restarts or after eight hours. A tier change does not stop a process that already started.
 

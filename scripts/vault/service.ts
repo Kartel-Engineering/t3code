@@ -26,9 +26,15 @@ type Run = {
   keys: string[];
   grant: string;
   fingerprint: string;
+  requestFingerprint: string;
   expires: number;
 };
-type Receipt = { fingerprint: string; status: string; code: number | null };
+type Receipt = {
+  fingerprint: string;
+  request_fingerprint: string | null;
+  status: string;
+  code: number | null;
+};
 type Execution =
   | { status: "completed"; exitCode: number }
   | { status: "failed_to_start" | "outcome_unknown" };
@@ -39,7 +45,6 @@ const tokenFormat = /^[A-Za-z0-9_-]{32,128}$/;
 const maxBody = 192 * 1024;
 const requestLifetime = 5 * 60 * 1000;
 const grantLifetime = 8 * 60 * 60 * 1000;
-const posix = process.platform !== "win32";
 const name = (value: unknown): value is string =>
   typeof value === "string" &&
   value === value.trim() &&
@@ -56,6 +61,16 @@ const variable = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 const variableName = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const runtimeVariable =
   /^(?:PATH$|HOME$|LD_|DYLD_|GLIBC_TUNABLES$|GCONV_PATH$|BASH_ENV$|ENV$|NODE_OPTIONS$|NODE_PATH$)/i;
+
+function hasVaultSupervisor() {
+  if (process.platform !== "linux" || process.ppid !== 1) return false;
+  try {
+    const init = NodeFS.readFileSync("/proc/1/comm", "utf8").trim();
+    return ["catatonit", "podman-init", "tini", "docker-init"].includes(init);
+  } catch {
+    return false;
+  }
+}
 
 function privateFile(path: string) {
   const fd = NodeFS.openSync(
@@ -184,8 +199,7 @@ function execute(tool: Tool, args: string[], env: Record<string, string>) {
         cwd: tool.cwd,
         env,
         stdio: "ignore",
-        detached: posix,
-        windowsHide: true,
+        detached: true,
       });
     } catch {
       resolve({ status: "failed_to_start" });
@@ -196,8 +210,7 @@ function execute(tool: Tool, args: string[], env: Record<string, string>) {
     const stop = () => {
       if (child.pid === undefined) return true;
       try {
-        if (posix) process.kill(-child.pid, "SIGKILL");
-        else child.kill("SIGKILL");
+        process.kill(-child.pid, "SIGKILL");
         return true;
       } catch (cause) {
         return (cause as NodeJS.ErrnoException).code === "ESRCH";
@@ -213,7 +226,7 @@ function execute(tool: Tool, args: string[], env: Record<string, string>) {
     });
     child.once("close", (code) => {
       NodeTimers.clearTimeout(timeout);
-      const stopped = !posix || stop();
+      const stopped = stop();
       resolve(
         code === null || !stopped
           ? { status: "outcome_unknown" }
@@ -233,29 +246,35 @@ function full(cache: ReadonlyMap<string, Run>, machine: string, perMachine: numb
 }
 
 export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
+  if (process.platform === "win32") throw new Error("Vault requires POSIX process groups.");
   const { machines, tools, items, sets } = validatedConfig(config);
   const origin = configOrigin(config.origin);
   db.exec(`
     CREATE TABLE IF NOT EXISTS machine_tiers (machine TEXT PRIMARY KEY, tier TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS receipts (
-      id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL, code INTEGER, machine TEXT
+      id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL, code INTEGER,
+      machine TEXT, request_fingerprint TEXT
     );
   `);
-  if (
-    !db
+  const receiptColumns = new Set(
+    db
       .prepare("PRAGMA table_info(receipts)")
       .all()
-      .some((column) => column.name === "machine")
-  ) {
-    db.exec("ALTER TABLE receipts ADD COLUMN machine TEXT");
+      .map((column) => column.name),
+  );
+  if (!receiptColumns.has("machine")) db.exec("ALTER TABLE receipts ADD COLUMN machine TEXT");
+  if (!receiptColumns.has("request_fingerprint")) {
+    db.exec("ALTER TABLE receipts ADD COLUMN request_fingerprint TEXT");
   }
   db.exec("CREATE INDEX IF NOT EXISTS receipts_machine ON receipts(machine)");
   const tierAt = db.prepare("SELECT tier FROM machine_tiers WHERE machine = ?");
-  const getReceipt = db.prepare("SELECT fingerprint,status,code FROM receipts WHERE id = ?");
+  const getReceipt = db.prepare(
+    "SELECT fingerprint,request_fingerprint,status,code FROM receipts WHERE id = ?",
+  );
   // Keep all prior claims. Both ceilings apply in the same statement as the new claim.
   const putReceipt = db.prepare(
-    `INSERT INTO receipts(id,fingerprint,status,machine)
-     SELECT ?,?,?,?
+    `INSERT INTO receipts(id,fingerprint,request_fingerprint,status,machine)
+     SELECT ?,?,?,?,?
      WHERE (SELECT COUNT(*) FROM receipts WHERE machine = ?) < 4096
        AND (SELECT COUNT(*) FROM receipts) < 65536`,
   );
@@ -291,33 +310,54 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
     ) {
       return denied();
     }
+    const id = digest(JSON.stringify([machine, threadId, requestId]));
+    const receipt = getReceipt.get(id) as Receipt | undefined;
+    let selector: string | string[];
+    let canonical: string[] | undefined;
+    if (set === undefined) {
+      if (
+        !Array.isArray(keys) ||
+        keys.length < 1 ||
+        keys.length > 32 ||
+        !keys.every(name) ||
+        new Set(keys.map(variable)).size !== keys.length
+      ) {
+        return denied();
+      }
+      selector = canonical = keys.toSorted();
+    } else {
+      if (!name(set)) return denied();
+      selector = set;
+      canonical = sets.get(set)?.toSorted();
+    }
+    const requestFingerprint = digest(JSON.stringify([tool, selector, args]));
+    const grant = canonical && digest(JSON.stringify([machine, threadId, tool, canonical]));
+    const fingerprint = grant && digest(JSON.stringify([grant, args]));
+    if (receipt !== undefined) {
+      if (
+        receipt.request_fingerprint === requestFingerprint ||
+        receipt.fingerprint === fingerprint
+      ) {
+        return json(response, {
+          status: receipt.status,
+          ...(receipt.code === null ? {} : { exitCode: receipt.code }),
+        });
+      }
+      if (receipt.request_fingerprint === null && typeof selector === "string") {
+        return json(response, { status: "outcome_unknown" });
+      }
+      return denied();
+    }
+
     const approved = tools.get(tool);
-    const selected = set === undefined ? keys : name(set) ? sets.get(set) : undefined;
     if (
       approved === undefined ||
-      !Array.isArray(selected) ||
-      selected.length < 1 ||
-      selected.length > 32 ||
-      !selected.every(
-        (key): key is string =>
-          name(key) && items.has(key) && approved.secretVariables.includes(variable(key)),
-      ) ||
-      new Set(selected.map(variable)).size !== selected.length
+      canonical === undefined ||
+      grant === undefined ||
+      fingerprint === undefined ||
+      !canonical.every((key) => items.has(key) && approved.secretVariables.includes(variable(key)))
     )
       return denied();
-
-    const canonical = selected.toSorted();
-    const id = digest(JSON.stringify([machine, threadId, requestId]));
-    const grant = digest(JSON.stringify([machine, threadId, tool, canonical]));
-    const fingerprint = digest(JSON.stringify([grant, args]));
-    const receipt = getReceipt.get(id) as Receipt | undefined;
-    if (receipt !== undefined) {
-      if (receipt.fingerprint !== fingerprint) return denied();
-      return json(response, {
-        status: receipt.status,
-        ...(receipt.code === null ? {} : { exitCode: receipt.code }),
-      });
-    }
 
     const request = pending.get(id);
     if (request !== undefined && request.fingerprint !== fingerprint) return denied();
@@ -332,6 +372,7 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
           tool,
           keys: canonical,
           fingerprint,
+          requestFingerprint,
           grant,
           expires: performance.now() + requestLifetime,
         });
@@ -341,9 +382,12 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
     const active = running.get(machine) ?? 0;
     if (active >= 2 || runningTotal >= 8) return json(response, { status: "busy" });
     const env = Object.fromEntries(canonical.map((key) => [variable(key), items.get(key)!]));
-    if (posix) env.PATH = "/usr/bin:/bin";
+    env.PATH = "/usr/bin:/bin";
     // Commit the claim before spawn. A crash leaves outcome_unknown for every future replay.
-    if (putReceipt.run(id, fingerprint, "outcome_unknown", machine, machine).changes === 0) {
+    if (
+      putReceipt.run(id, fingerprint, requestFingerprint, "outcome_unknown", machine, machine)
+        .changes === 0
+    ) {
       return json(response, { status: "capacity_exhausted" });
     }
     pending.delete(id);
@@ -477,8 +521,14 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
             grants.set(entry.grant, { ...entry, expires: performance.now() + grantLifetime });
           } else {
             if (
-              putReceipt.run(entry.id, entry.fingerprint, "denied", entry.machine, entry.machine)
-                .changes === 0
+              putReceipt.run(
+                entry.id,
+                entry.fingerprint,
+                entry.requestFingerprint,
+                "denied",
+                entry.machine,
+                entry.machine,
+              ).changes === 0
             ) {
               return json(response, { status: "capacity_exhausted" }, 409);
             }
@@ -500,6 +550,12 @@ export function createVault(config: Config, db: NodeSqlite.DatabaseSync) {
 if (import.meta.main) {
   // ponytail: the operator provisions an encrypted inventory file. Interactive imports belong in the next slice.
   const [action, path, otherPath, portString] = process.argv.slice(2);
+  if (action === "serve" && !hasVaultSupervisor()) {
+    process.stderr.write(
+      "Run Vault directly under a container init in a private Linux PID namespace.\n",
+    );
+    process.exit(1);
+  }
   try {
     if (path === undefined || otherPath === undefined || process.env.VAULT_KEY_FILE === undefined)
       throw new Error();
