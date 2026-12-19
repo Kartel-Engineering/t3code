@@ -14530,5 +14530,7 @@
   "1200e62a6d540c14": [["hop"], " · Não verificado"],
   "35191466396e93e0": ["+", ["percent"], "% agora"],
   "eb1790e015a8b351": ["+", ["percent"], "% Renova em instantes"],
-  "8e371011c030c973": ["+", ["percent"], "% em ", ["duration"]]
+  "8e371011c030c973": ["+", ["percent"], "% em ", ["duration"]],
+  "ea38c152d8fff1c8": "Vault key lookup",
+  "032645192f333e51": "Vault tool request"
 }

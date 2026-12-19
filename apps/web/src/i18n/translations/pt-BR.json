@@ -23781,5 +23781,9 @@
   "db7510b9fd01d062": "Substituições",
   "4b0d04596075e4c8": "Todos os repositórios usam a conta padrão. Adicione uma substituição para usar outro login em um proprietário ou repositório.",
   "1c62629150f90c20": "Todos os repositórios deste proprietário",
-  "d474542c17ada902": "Adicionar substituição"
+  "d474542c17ada902": "Adicionar substituição",
+  "ea38c152d8fff1c8": "Vault key lookup",
+  "032645192f333e51": "Vault tool request",
+  "042b498c58dc4402": "Vault",
+  "ea69c6f8c447909f": "Open access matrix"
 }

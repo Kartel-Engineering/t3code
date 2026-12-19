@@ -23605,5 +23605,9 @@
   "db7510b9fd01d062": "Åsidosättningar",
   "4b0d04596075e4c8": "Alla repon använder standardkontot. Lägg till en åsidosättning för att använda en annan inloggning för en ägare eller ett repo.",
   "1c62629150f90c20": "Alla repon som ägaren har",
-  "d474542c17ada902": "Lägg till åsidosättning"
+  "d474542c17ada902": "Lägg till åsidosättning",
+  "ea38c152d8fff1c8": "Vault key lookup",
+  "032645192f333e51": "Vault tool request",
+  "042b498c58dc4402": "Vault",
+  "ea69c6f8c447909f": "Open access matrix"
 }
