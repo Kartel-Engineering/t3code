@@ -5,10 +5,10 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
-import * as NodeTest from "node:test";
+import { test } from "vite-plus/test";
 import { createVault, seal } from "./service.ts";
 
-NodeTest.test("matrix policy, approval scope, and durable request claims", async () => {
+test("matrix policy, approval scope, and durable request claims", async () => {
   const testHome = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "vault-test-"));
   const state = NodePath.join(testHome, "state.sqlite");
   let db = new NodeSqlite.DatabaseSync(state);
