@@ -1,10 +1,12 @@
 # Vault in the Kartel fork
 
-Vault is an opt-in integration for approved commands. A linked T3 Code machine can search key names, request a named set, or ask Vault to supply selected variables to a tool. The tool runs on the Vault host in its configured directory. Its output stays out of T3 Code.
+Vault is an opt-in integration for approved commands. A linked T3 Code machine can search key names, request a named set, or ask Vault to supply selected variables to a tool. The tool runs on the Vault host in its configured directory. Vault discards its standard output and standard error. T3 Code receives status and exit code.
 
 ## Set up the Vault host
 
 Use a dedicated account or container on a trusted host. Approve only tools you trust with every supported argument. Tools have the Vault process's OS access. Use a trusted executable and working directory that agents cannot modify.
+
+Vault supplies only the selected variables. If the tool needs a runtime path or home directory, use an operator-controlled wrapper that supplies fixed values. Whole-tool approval lets that tool read and transmit the selected values, including through its exit status.
 
 1. Put a 32-byte random key in a private file. Set `VAULT_KEY_FILE` to its absolute path. Keep a separate copy for recovery.
 2. Give the operator and each machine a distinct high-entropy token. Use the SHA-256 digest of each token in the private inventory JSON.
@@ -40,6 +42,10 @@ Keep the sealed inventory, its key, and the receipt database together in your ba
 ## Connect T3 Code
 
 Set `T3CODE_VAULT_URL` to the service origin in the T3 Code server process. Set `T3CODE_VAULT_TOKEN_FILE` to a private file with the machine token. Restart the T3 Code server. Only configured servers advertise `vault_list` and `vault_run`.
+
+Vault trusts the holder of the machine token to assert the thread ID. T3 Code verifies that ID for MCP calls. A full-access agent that runs as the T3 Code server's OS user can read a mode-0600 token file. That makes the agent a machine-level caller with access to that machine's thread grants.
+
+Use synthetic credentials on shared-account installations. Before you enroll real credentials, isolate the machine token from agent shells and processes with an OS account boundary or sandbox.
 
 Open **Settings → Secrets → Vault → Open access matrix**. Sign in to Vault with user name `vault` and the operator token. New machines start on **Ask first**. Set the tier for each machine. Select **Save** to apply the change.
 
