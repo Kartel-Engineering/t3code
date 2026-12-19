@@ -15,12 +15,12 @@ it.effect("keeps the broker credential on the configured origin and projects kno
     );
     const tokenFile = NodePath.join(directory, "token");
     const token = "fake_test_credential".repeat(2);
-    let mode: "list" | "redirect" = "list";
+    let mode: "list" | "redirect" | "denied" = "list";
     let redirected = false;
     const server = NodeHttp.createServer((request, response) => {
       if (request.url === "/redirected") redirected = true;
-      if (request.headers.authorization !== `Bearer ${token}`) {
-        response.writeHead(401).end();
+      if (mode === "denied" || request.headers.authorization !== `Bearer ${token}`) {
+        response.writeHead(403).end();
       } else if (mode === "redirect") {
         response.writeHead(307, { Location: "/redirected" }).end();
       } else {
@@ -59,9 +59,23 @@ it.effect("keeps the broker credential on the configured origin and projects kno
     });
     if (config === undefined) throw new Error("Expected a loopback Vault URL");
     const list = VaultClient.use((client) => client.list({})).pipe(Effect.provide(layer(config)));
+    const run = VaultClient.use((client) =>
+      client.run({
+        threadId: "mcp:thread%3Afixture",
+        requestId: "run:deploy",
+        tool: "verify",
+        args: [],
+        keys: ["SITE_TOKEN"],
+      }),
+    ).pipe(Effect.provide(layer(config)));
     expect(yield* list).toEqual({ status: "ok", keys: ["SITE_TOKEN"], sets: ["website"] });
     mode = "redirect";
     expect((yield* Effect.flip(list))._tag).toBe("VaultUnavailable");
+    expect(yield* run).toEqual({ status: "outcome_unknown" });
     expect(redirected).toBe(false);
+    mode = "denied";
+    expect(yield* run).toEqual({ status: "denied" });
+    yield* Effect.promise(() => NodeFSP.rm(tokenFile));
+    expect(yield* run).toEqual({ status: "unavailable" });
   }).pipe(Effect.scoped),
 );

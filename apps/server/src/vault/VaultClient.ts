@@ -8,10 +8,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
-const Name = TrimmedNonEmptyString.check(Schema.isMaxLength(200));
+const Text = TrimmedNonEmptyString.check(Schema.isMaxLength(200));
+const Name = Text.check(Schema.isPattern(/^[A-Za-z0-9_./ -]+$/));
 const Names = Schema.Array(Name).check(Schema.isMaxLength(256));
 
-export const VaultListInput = Schema.Struct({ query: Schema.optionalKey(Name) });
+export const VaultListInput = Schema.Struct({ query: Schema.optionalKey(Text) });
 export const VaultRunInput = Schema.Struct({
   requestId: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
   tool: Name,
@@ -23,13 +24,27 @@ export const VaultListResult = Schema.Union([
   Schema.Struct({ status: Schema.Literal("ok"), keys: Names, sets: Names }),
   Schema.Struct({ status: Schema.Literal("denied") }),
 ]);
-export const VaultRunResult = Schema.Struct({
-  status: Schema.Literals(["approval_required", "denied", "completed", "outcome_unknown"]),
-  exitCode: Schema.optionalKey(Schema.Int),
-});
+export const VaultRunResult = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literals([
+      "approval_required",
+      "busy",
+      "denied",
+      "failed_to_start",
+      "outcome_unknown",
+      "unavailable",
+    ]),
+  }),
+  Schema.Struct({ status: Schema.Literal("completed"), exitCode: Schema.Int }),
+]);
 
 export class VaultUnavailable extends Schema.TaggedError<VaultUnavailable>()(
   "VaultUnavailable",
+  {},
+) {}
+
+class VaultOutcomeUnknown extends Schema.TaggedError<VaultOutcomeUnknown>()(
+  "VaultOutcomeUnknown",
   {},
 ) {}
 
@@ -41,7 +56,7 @@ export class VaultClient extends Context.Service<
     ) => Effect.Effect<typeof VaultListResult.Type, VaultUnavailable>;
     readonly run: (
       input: typeof VaultRunInput.Type & { readonly threadId: string },
-    ) => Effect.Effect<typeof VaultRunResult.Type, VaultUnavailable>;
+    ) => Effect.Effect<typeof VaultRunResult.Type>;
   }
 >()("t3/vault/VaultClient") {}
 
@@ -88,9 +103,9 @@ const make = (config: NonNullable<ReturnType<typeof readVaultConfig>>) => {
     path: "/v1/list" | "/v1/run",
     input: unknown,
     schema: S,
+    token: string,
     signal: AbortSignal,
   ) => {
-    const token = await readToken(config.tokenFile);
     // oxlint-disable-next-line effecttsgo/global-fetch -- Keep redirects disabled and bound decoded response bytes before schema validation.
     const response = await fetch(new URL(path, config.origin), {
       method: "POST",
@@ -101,17 +116,20 @@ const make = (config: NonNullable<ReturnType<typeof readVaultConfig>>) => {
       body: JSON.stringify(input),
     });
     if (!response.ok || response.body === null) {
-      await response.body?.cancel();
-      throw new VaultUnavailable();
+      await response.body?.cancel().catch(() => undefined);
+      if (response.status === 401 || response.status === 403) {
+        return Schema.decodeUnknownSync(schema)({ status: "denied" });
+      }
+      throw new VaultOutcomeUnknown();
     }
     const reader = response.body.getReader();
-    const buffer = new Uint8Array(64 * 1024);
+    const buffer = new Uint8Array(128 * 1024);
     let offset = 0;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (offset + value.length > buffer.length) throw new VaultUnavailable();
+        if (offset + value.length > buffer.length) throw new VaultOutcomeUnknown();
         buffer.set(value, offset);
         offset += value.length;
       }
@@ -127,18 +145,31 @@ const make = (config: NonNullable<ReturnType<typeof readVaultConfig>>) => {
     input: unknown,
     schema: S,
   ) =>
-    Effect.tryPromise({
-      try: (signal) => readResponse(path, input, schema, signal),
-      // Do not surface the response body, URL, token, or decode failure.
-      catch: () => new VaultUnavailable(),
+    Effect.gen(function* () {
+      const token = yield* Effect.tryPromise({
+        try: () => readToken(config.tokenFile),
+        catch: () => new VaultUnavailable(),
+      });
+      return yield* Effect.tryPromise({
+        try: (signal) => readResponse(path, input, schema, token, signal),
+        // A request that reached the broker can already have started the tool.
+        catch: () => new VaultOutcomeUnknown(),
+      });
     });
 
   return VaultClient.of({
     list: Effect.fn("VaultClient.list")((input: typeof VaultListInput.Type) =>
-      request("/v1/list", input, VaultListResult),
+      request("/v1/list", input, VaultListResult).pipe(
+        Effect.mapError(() => new VaultUnavailable()),
+      ),
     ),
     run: Effect.fn("VaultClient.run")((input: typeof VaultRunInput.Type & { threadId: string }) =>
-      request("/v1/run", input, VaultRunResult),
+      request("/v1/run", input, VaultRunResult).pipe(
+        Effect.catchTags({
+          VaultUnavailable: () => Effect.succeed({ status: "unavailable" as const }),
+          VaultOutcomeUnknown: () => Effect.succeed({ status: "outcome_unknown" as const }),
+        }),
+      ),
     ),
   });
 };

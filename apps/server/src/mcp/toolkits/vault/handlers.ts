@@ -28,9 +28,7 @@ export const layer = McpToolAccess.toLayer(VaultToolkit, {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const thread = yield* McpInvocationContext.requireThreadScope(scope, "Vault tool runs");
       const vault = yield* VaultClient;
-      return yield* vault
-        .run({ ...input, threadId: thread.thread.threadId })
-        .pipe(Effect.orElseSucceed(() => ({ status: "outcome_unknown" as const })));
+      return yield* vault.run({ ...input, threadId: thread.thread.threadId });
     }),
   ),
 });
