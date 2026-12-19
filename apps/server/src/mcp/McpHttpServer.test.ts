@@ -60,6 +60,7 @@ import * as PullRequestReadCache from "../pullRequest/PullRequestReadCache.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as VaultClient from "../vault/VaultClient.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
@@ -77,6 +78,8 @@ import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
+import * as VaultHandlers from "./toolkits/vault/handlers.ts";
+import { VaultToolkit } from "./toolkits/vault/tools.ts";
 
 const environmentId = EnvironmentId.make("environment-mcp-test");
 const environmentDescriptor = descriptorOf(environmentId, "MCP HTTP server test");
@@ -1340,7 +1343,7 @@ it.effect("gives outside clients an upload URL on the origin their request reach
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("offers agent feedback tools only while the setting is on, to every client", () =>
+it.effect("gates feedback by its setting and binds Vault runs to the credential's thread", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const registryContext = yield* Layer.build(layerSessionRegistry);
@@ -1351,6 +1354,26 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
         capabilities: new Set(["orchestration"]),
       });
       const agentToken = agentIssued.config.authorizationHeader.slice("Bearer ".length);
+      const vaultThreads = ["thread-vault-first", "thread-vault-second"] as const;
+      const vaultTokens = yield* Effect.forEach(vaultThreads, (id) =>
+        registry
+          .issue({
+            threadId: ThreadId.make(id),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            vaultOnly: true,
+          })
+          .pipe(Effect.map(({ config }) => config.authorizationHeader.slice("Bearer ".length))),
+      );
+      const vaultToken = vaultTokens[0]!;
+      const requestedThreads: string[] = [];
+      const vaultFixture = Layer.succeed(VaultClient.VaultClient, {
+        list: () => Effect.succeed({ status: "ok", keys: ["TEST_KEY"], sets: [] }),
+        run: ({ threadId }) =>
+          Effect.sync(() => {
+            requestedThreads.push(threadId);
+            return { status: "completed" as const, exitCode: 0 };
+          }),
+      });
       // Any OAuth client can register under the label `t3 feedback` signs in with.
       const cliScope: McpInvocationContext.McpInvocationScope = {
         environmentId,
@@ -1365,11 +1388,13 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
       const serverLayer = McpHttpServer.layerMcpTransport(
         Layer.mergeAll(
           McpHttpServer.toolkitRegistration(FeedbackToolkit, FeedbackHandlers.layer),
+          McpHttpServer.toolkitRegistration(VaultToolkit, VaultHandlers.layer),
           McpHttpServer.layerToolSearch,
         ),
       ).pipe(
         Layer.provide(Layer.succeedContext(settingsContext)),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(vaultFixture),
         Layer.provide(
           Layer.succeed(
             Feedback.FeedbackService,
@@ -1463,7 +1488,31 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
       expect(yield* found).toEqual(expect.arrayContaining(["t3_feedback"]));
       for (const token of [agentToken, "cliToken"]) {
         expect(yield* listed(token)).toEqual(["t3_feedback"]);
+        expect(
+          yield* rpc(token, "tools/call", { name: "vault_list", arguments: {} }),
+        ).toMatchObject({
+          error: { code: -32602, message: "Tool 'vault_list' not found" },
+        });
       }
+      expect(yield* listed(vaultToken)).toEqual(["vault_list", "vault_run"]);
+      expect(
+        yield* rpc(vaultToken, "tools/call", { name: "vault_list", arguments: {} }),
+      ).toMatchObject({
+        result: { structuredContent: { status: "ok", keys: ["TEST_KEY"], sets: [] } },
+      });
+      expect(yield* report(vaultToken)).toMatchObject({
+        error: { code: -32602, message: "Tool 't3_feedback' not found" },
+      });
+      for (const token of vaultTokens) {
+        const body = yield* rpc(token, "tools/call", {
+          name: "vault_run",
+          arguments: { tool: "verify", args: [], keys: ["TEST_KEY"], requestId: "verify" },
+        });
+        expect(body).toMatchObject({
+          result: { structuredContent: { status: "completed", exitCode: 0 } },
+        });
+      }
+      expect(requestedThreads).toEqual(vaultThreads);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

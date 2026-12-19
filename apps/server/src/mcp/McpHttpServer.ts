@@ -478,7 +478,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     }
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
-      limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
+      limited.thread === undefined || limited.thread.vaultOnly === true
+        ? undefined
+        : yield* lookupForge(limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -1741,6 +1743,20 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
+const layerVaultVisibility = McpServer.visibility(
+  ({ method, target }: McpServer.MiddlewareOptions) =>
+    Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+      Effect.map((scope) => {
+        const vaultTool =
+          (method === "tools/list" || method === "tools/call") &&
+          Object.hasOwn(VaultToolkit.tools, target);
+        const vaultOnly = Option.getOrUndefined(scope)?.thread?.vaultOnly === true;
+        return vaultOnly ? vaultTool : !vaultTool;
+      }),
+    ),
+  { global: true },
+);
+
 export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
   McpServer.layerHttp({
     name: "T3 Code",
@@ -1748,7 +1764,7 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
     path: MCP_HTTP_PATH,
     protocols: mcpProtocols,
     allowSessionTermination: true,
-    registrations,
+    registrations: Layer.mergeAll(registrations, layerVaultVisibility),
   }).pipe(Layer.provide(layerMcpAuthMiddleware));
 
 /** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
@@ -1971,6 +1987,7 @@ const layerDeferredListing = McpServer.visibility(
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      if (Option.getOrUndefined(scope)?.thread?.vaultOnly === true) return true;
       const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
       if (
         providerSessionId !== undefined &&

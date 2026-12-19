@@ -28,7 +28,7 @@ const VaultList = Tool.make("vault_list", {
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutVaultCredential);
 
 const VaultRun = Tool.make("vault_run", {
   ...shared,
@@ -38,6 +38,6 @@ const VaultRun = Tool.make("vault_run", {
   success: VaultRunResult,
 })
   .annotate(Tool.Destructive, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWithoutVaultCredential);
 
 export const VaultToolkit = Toolkit.make(VaultList, VaultRun);

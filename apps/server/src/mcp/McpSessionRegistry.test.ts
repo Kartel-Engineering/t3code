@@ -63,6 +63,26 @@ it.effect("stores only a token hash, resolves the bearer token, and revokes by t
   }),
 );
 
+it.effect("scopes an isolated Vault credential to its thread and revokes it with the worker", () =>
+  Effect.gen(function* () {
+    const registry = yield* makeRegistry(() => 1_000);
+    const threadId = ThreadId.make("thread-isolated-vault");
+    const issued = yield* registry.issue({
+      threadId,
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      capabilities: new Set(["preview"]),
+      vaultOnly: true,
+    });
+    const token = issued.config.authorizationHeader.slice("Bearer ".length);
+    expect(yield* registry.resolve(token)).toMatchObject({
+      thread: { threadId, vaultOnly: true },
+      capabilities: new Set(),
+    });
+    yield* registry.revokeProviderSession(issued.config.providerSessionId);
+    expect(yield* registry.resolve(token)).toBeUndefined();
+  }),
+);
+
 it.effect("always grants pull-requests and gates browser and device access independently", () =>
   Effect.gen(function* () {
     const registry = yield* makeRegistry(() => 1_000);
