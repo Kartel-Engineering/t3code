@@ -6,7 +6,7 @@ Vault is an opt-in integration for approved commands. A linked T3 Code machine c
 
 Use a dedicated account or container on a trusted host. Approve only tools you trust with every supported argument. Tools have the Vault process's OS access. Use a trusted executable and working directory that agents cannot modify.
 
-Run the Vault service in a private Linux PID namespace under a container init. For example, use rootless Podman with `--pid=private --init` and launch Node directly as the container command. The init reaps orphaned workers and exits after Vault exits. Linux then stops every process in that namespace.
+Run the Vault service in a private Linux PID namespace under a container init. For rootless Podman, use `--pid=private --init --entrypoint node` and pass the Vault script and `serve` arguments as the container command. Vault checks that this is the init's main command. When Vault exits, the init exits and Linux stops every process in that namespace.
 
 Vault supplies selected variables only if the tool lists them in `secretVariables`. If the tool needs a custom runtime path or home directory, use an operator-controlled wrapper with fixed values. Whole-tool approval gives the tool access to the selected values for every supported command.
 

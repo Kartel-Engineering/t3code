@@ -62,11 +62,38 @@ const variableName = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const runtimeVariable =
   /^(?:PATH$|HOME$|LD_|DYLD_|GLIBC_TUNABLES$|GCONV_PATH$|BASH_ENV$|ENV$|NODE_OPTIONS$|NODE_PATH$)/i;
 
+export function initRunsVault(
+  initArgs: readonly string[],
+  initDirectory: string,
+  vaultArgs: readonly string[],
+  scriptIndex: number,
+) {
+  if (initArgs[1] !== "--") return false;
+  const command = initArgs.slice(2);
+  return (
+    command.length === vaultArgs.length &&
+    command.every((arg, index) =>
+      index === scriptIndex
+        ? NodePath.resolve(initDirectory, arg) === vaultArgs[index]
+        : arg === vaultArgs[index],
+    )
+  );
+}
+
 function hasVaultSupervisor() {
   if (process.platform !== "linux" || process.ppid !== 1) return false;
   try {
     const init = NodeFS.readFileSync("/proc/1/comm", "utf8").trim();
-    return ["catatonit", "podman-init", "tini", "docker-init"].includes(init);
+    if (!["catatonit", "podman-init", "tini", "docker-init"].includes(init)) return false;
+    // PID 1 can also adopt processes it did not launch. Check its main command.
+    const initArgs = NodeFS.readFileSync("/proc/1/cmdline", "utf8").split("\0").slice(0, -1);
+    const initDirectory = NodeFS.readlinkSync("/proc/1/cwd");
+    return initRunsVault(
+      initArgs,
+      initDirectory,
+      [process.argv0, ...process.execArgv, ...process.argv.slice(1)],
+      process.execArgv.length + 1,
+    );
   } catch {
     return false;
   }
@@ -552,7 +579,7 @@ if (import.meta.main) {
   const [action, path, otherPath, portString] = process.argv.slice(2);
   if (action === "serve" && !hasVaultSupervisor()) {
     process.stderr.write(
-      "Run Vault directly under a container init in a private Linux PID namespace.\n",
+      "Run Vault as the main command of a container init in a private Linux PID namespace.\n",
     );
     process.exit(1);
   }

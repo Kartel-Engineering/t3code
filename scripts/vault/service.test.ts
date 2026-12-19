@@ -7,7 +7,41 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import { test } from "vite-plus/test";
-import { createVault, seal } from "./service.ts";
+import { createVault, initRunsVault, seal } from "./service.ts";
+
+test("accepts the init's Vault command and rejects a different main command", () => {
+  const service = NodePath.resolve("vault/service.ts");
+  const args = [
+    "node",
+    "--no-warnings",
+    service,
+    "serve",
+    "/private/inventory",
+    "/private/db",
+    "8710",
+  ];
+  const initCommand = [
+    "/run/podman-init",
+    "--",
+    "node",
+    "--no-warnings",
+    "vault/service.ts",
+    ...args.slice(3),
+  ];
+  NodeAssert.equal(initRunsVault(initCommand, process.cwd(), args, 2), true);
+  NodeAssert.equal(
+    initRunsVault(["/run/podman-init", "--", "sh", "-c", "wait"], process.cwd(), args, 2),
+    false,
+  );
+  NodeAssert.equal(
+    initRunsVault(["/run/podman-init", "-P", ...initCommand.slice(1)], process.cwd(), args, 2),
+    false,
+  );
+  NodeAssert.equal(
+    initRunsVault([...initCommand.slice(0, -1), "8711"], process.cwd(), args, 2),
+    false,
+  );
+});
 
 test("matrix policy, approval scope, and durable request claims", async () => {
   const unsupervised = NodeChildProcess.spawnSync(
