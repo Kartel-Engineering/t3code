@@ -1,8 +1,13 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Use OS flags to reject links and avoid blocking on a pipe.
+import * as NodeFS from "node:fs";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Validate and read one credential descriptor.
+import * as NodeFSP from "node:fs/promises";
 import { TrimmedNonEmptyString } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -80,10 +85,47 @@ export function readVaultConfig(env: NodeJS.ProcessEnv) {
   return { origin: url.origin };
 }
 
+async function readToken(path: string, platform: NodeJS.Platform) {
+  // Windows uses the controller directory's ACL. Its mode bits do not represent that ACL.
+  const windowsFile =
+    platform === "win32" ? await NodeFSP.lstat(path, { bigint: true }) : undefined;
+  if (windowsFile !== undefined && !windowsFile.isFile()) throw new VaultUnavailable();
+  const handle = await NodeFSP.open(
+    path,
+    NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+  );
+  try {
+    const stat = await handle.stat({ bigint: true });
+    if (
+      !stat.isFile() ||
+      stat.size > 256n ||
+      (windowsFile === undefined
+        ? (stat.mode & 0o077n) !== 0n
+        : stat.ino !== windowsFile.ino || stat.dev !== windowsFile.dev)
+    ) {
+      throw new VaultUnavailable();
+    }
+    const buffer = new Uint8Array(257);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    if (bytesRead > 256) throw new VaultUnavailable();
+    const token = new TextDecoder().decode(buffer.subarray(0, bytesRead)).trim();
+    if (!/^[A-Za-z0-9_-]{32,128}$/.test(token)) throw new VaultUnavailable();
+    return token;
+  } finally {
+    await handle.close();
+  }
+}
+
 const make = Effect.fn("VaultClient.make")(function* (
   config: NonNullable<ReturnType<typeof readVaultConfig>>,
 ) {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const tokenFile =
+    secrets.directory === undefined
+      ? undefined
+      : path.join(secrets.directory, "vault-machine-token.bin");
   const readResponse = async <S extends Schema.ConstraintDecoder<unknown>>(
     path: "/v1/list" | "/v1/run",
     input: unknown,
@@ -129,14 +171,11 @@ const make = Effect.fn("VaultClient.make")(function* (
     S extends Schema.ConstraintDecoder<unknown>,
     E extends VaultUnavailable | VaultOutcomeUnknown,
   >(path: "/v1/list" | "/v1/run", input: unknown, schema: S, onDispatchFailure: () => E) {
-    const credential = yield* secrets
-      .get("vault-machine-token")
-      .pipe(Effect.orElseSucceed(Option.none));
-    if (Option.isNone(credential) || credential.value.byteLength > 256) {
-      return yield* new VaultUnavailable();
-    }
-    const token = new TextDecoder().decode(credential.value).trim();
-    if (!/^[A-Za-z0-9_-]{32,128}$/.test(token)) return yield* new VaultUnavailable();
+    if (tokenFile === undefined) return yield* new VaultUnavailable();
+    const token = yield* Effect.tryPromise({
+      try: () => readToken(tokenFile, platform),
+      catch: () => new VaultUnavailable(),
+    });
     return yield* Effect.tryPromise({
       try: (signal) => readResponse(path, input, schema, token, signal),
       // A request that reached the broker can already have started the tool.

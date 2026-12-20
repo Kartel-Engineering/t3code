@@ -2,9 +2,12 @@
 import * as NodeHttp from "node:http";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import { layer, readVaultConfig, VaultClient } from "./VaultClient.ts";
@@ -79,12 +82,21 @@ it.effect("keeps the broker credential on the configured origin and projects kno
     expect(yield* run).toEqual({ status: "unavailable" });
     yield* secrets.remove("vault-machine-token");
     expect(yield* run).toEqual({ status: "unavailable" });
+    if ((yield* HostProcess.Platform) !== "win32") {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = secrets.directory!;
+      const otherFile = path.join(directory, "other-fixture");
+      yield* fs.writeFileString(otherFile, token, { mode: 0o600 });
+      yield* fs.symlink(otherFile, path.join(directory, "vault-machine-token.bin"));
+      expect(yield* run).toEqual({ status: "unavailable" });
+    }
     expect(requests).toBe(requestsBeforeInvalidCredential);
   }).pipe(
     Effect.provide(
       ServerSecretStore.layer.pipe(
         Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-vault-client-" })),
-        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       ),
     ),
     Effect.scoped,
