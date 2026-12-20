@@ -1357,10 +1357,9 @@ it.effect("gates feedback by its setting and binds Vault runs to the credential'
       const vaultThreads = ["thread-vault-first", "thread-vault-second"] as const;
       const vaultTokens = yield* Effect.forEach(vaultThreads, (id) =>
         registry
-          .issue({
+          .issueVaultWorker({
             threadId: ThreadId.make(id),
             providerInstanceId: ProviderInstanceId.make("codex"),
-            vaultOnly: true,
           })
           .pipe(Effect.map(({ config }) => config.authorizationHeader.slice("Bearer ".length))),
       );

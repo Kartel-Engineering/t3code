@@ -202,6 +202,7 @@ const serve = Effect.gen(function* () {
                   browserToolsAvailable: false,
                 },
               }),
+            issueVaultWorker: () => Effect.die("unused"),
             resolve: (presented) =>
               Effect.succeed(presented === threadToken ? threadScope : undefined),
             touch: () => Effect.void,

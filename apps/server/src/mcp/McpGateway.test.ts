@@ -38,6 +38,7 @@ import * as McpGateway from "./McpGateway.ts";
 import * as McpGatewayHttp from "./McpGatewayHttp.ts";
 import type { McpThreadInvocationScope } from "./McpInvocationContext.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
+import * as McpSessionRegistryTestkit from "./McpSessionRegistry.testkit.ts";
 import { agentTools } from "./resolveAgentTools.ts";
 
 // Live clock throughout: the sign-in's expiry and the handler's refresh check must agree.
@@ -231,17 +232,17 @@ const sessions = new Map<string, McpThreadInvocationScope>([
   ["session-a-old", scopeOf(threadA, "credential-a-old")],
 ]);
 
-const registry = Layer.succeed(
+const registry = Layer.effect(
   McpSessionRegistry.McpSessionRegistry,
-  McpSessionRegistry.McpSessionRegistry.of({
-    issue: () => Effect.die("unused"),
-    resolve: (token) => Effect.succeed(sessions.get(token)),
-    touch: () => Effect.void,
-    revokeProviderSession: () => Effect.void,
-    revokeThread: () => Effect.void,
-    revokeAll: Effect.void,
-  }),
-);
+  McpSessionRegistry.McpSessionRegistry.pipe(
+    Effect.map((base) =>
+      McpSessionRegistry.McpSessionRegistry.of({
+        ...base,
+        resolve: (token) => Effect.succeed(sessions.get(token)),
+      }),
+    ),
+  ),
+).pipe(Layer.provide(McpSessionRegistryTestkit.layer));
 
 const makeShared = () => {
   const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));

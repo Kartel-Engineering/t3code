@@ -5,6 +5,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import type * as Scope from "effect/Scope";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
@@ -17,8 +18,6 @@ import { routineSpan } from "@t3tools/shared/observability";
 export interface McpCredentialRequest {
   readonly threadId: ThreadId;
   readonly providerInstanceId: ProviderInstanceId;
-  /** Only set for a worker launched with a protected OS boundary. */
-  readonly vaultOnly?: boolean;
   /** False omits the preview capability wherever the token is honored. Defaults to full access. */
   readonly browserToolsAvailable?: boolean;
   readonly capabilities?: ReadonlySet<McpInvocationContext.McpCapability>;
@@ -31,6 +30,10 @@ export interface McpIssuedCredential {
 
 export interface McpSessionRegistryShape {
   readonly issue: (request: McpCredentialRequest) => Effect.Effect<McpIssuedCredential>;
+  /** Acquire after the launcher establishes the worker's OS boundary. */
+  readonly issueVaultWorker: (
+    request: Pick<McpCredentialRequest, "threadId" | "providerInstanceId">,
+  ) => Effect.Effect<McpIssuedCredential, never, Scope.Scope>;
   readonly resolve: (
     rawToken: string,
   ) => Effect.Effect<McpInvocationContext.McpThreadInvocationScope | undefined>;
@@ -121,57 +124,58 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
       .digest(Digest.sha256, new TextEncoder().encode(token))
       .pipe(Effect.map(bytesToHex), Effect.orDie);
 
-  const issue: McpSessionRegistryShape["issue"] = Effect.fn("McpSessionRegistry.issue")(
-    function* (request) {
-      const issuedAlive = yield* currentAliveMark;
-      const providerSessionId = yield* random.uuidV4();
-      const rawToken = yield* random.randomBytes(32).pipe(Effect.map(tokenFromBytes), Effect.orDie);
-      const tokenHash = yield* hashToken(rawToken);
-      const browserToolsAvailable = request.browserToolsAvailable ?? true;
-      const scope: McpInvocationContext.McpThreadInvocationScope = {
+  // Registration shares the issuance span.
+  const registerCredential = Effect.fnUntraced(function* (
+    request: McpCredentialRequest,
+    vaultOnly = false,
+  ) {
+    const issuedAlive = yield* currentAliveMark;
+    const providerSessionId = yield* random.uuidV4();
+    const rawToken = yield* random.randomBytes(32).pipe(Effect.map(tokenFromBytes), Effect.orDie);
+    const tokenHash = yield* hashToken(rawToken);
+    const browserToolsAvailable = request.browserToolsAvailable ?? true;
+    const scope: McpInvocationContext.McpThreadInvocationScope = {
+      environmentId,
+      requestNamespace: providerSessionId,
+      thread: {
+        threadId: ThreadId.make(request.threadId),
+        providerSessionId,
+        providerInstanceId: ProviderInstanceId.make(request.providerInstanceId),
+        subagent: request.subagent === true,
+        ...(vaultOnly ? { vaultOnly: true } : {}),
+      },
+      client: undefined,
+      capabilities: new Set<McpInvocationContext.McpCapability>(
+        vaultOnly
+          ? []
+          : [
+              "orchestration",
+              "worktree",
+              "pull-requests",
+              "issues",
+              ...(request.capabilities ?? (browserToolsAvailable ? (["preview"] as const) : [])),
+            ],
+      ),
+      issuedAt: issuedAlive.wallMs,
+    };
+    yield* SynchronizedRef.update(state, ({ records }) => {
+      const next = new Map(records);
+      next.set(tokenHash, { tokenHash, scope, lastAlive: issuedAlive, expired: false });
+      return { records: next };
+    });
+    return {
+      config: {
         environmentId,
-        requestNamespace: providerSessionId,
-        thread: {
-          threadId: ThreadId.make(request.threadId),
-          providerSessionId,
-          providerInstanceId: ProviderInstanceId.make(request.providerInstanceId),
-          subagent: request.subagent === true,
-          ...(request.vaultOnly === true ? { vaultOnly: true } : {}),
-        },
-        client: undefined,
-        capabilities: new Set<McpInvocationContext.McpCapability>(
-          request.vaultOnly === true
-            ? []
-            : [
-                "orchestration",
-                "worktree",
-                "pull-requests",
-                "issues",
-                ...(request.capabilities ?? (browserToolsAvailable ? (["preview"] as const) : [])),
-              ],
-        ),
-        issuedAt: issuedAlive.wallMs,
-      };
-      yield* SynchronizedRef.update(state, ({ records }) => {
-        const next = new Map(records);
-        next.set(tokenHash, { tokenHash, scope, lastAlive: issuedAlive, expired: false });
-        return { records: next };
-      });
-      return {
-        config: {
-          environmentId,
-          threadId: scope.thread.threadId,
-          providerSessionId,
-          providerInstanceId: scope.thread.providerInstanceId,
-          ...(scope.thread.vaultOnly === true ? { vaultOnly: true } : {}),
-          endpoint,
-          authorizationHeader: `Bearer ${rawToken}`,
-          browserToolsAvailable: scope.capabilities.has("preview"),
-          capabilities: scope.capabilities,
-        },
-      };
-    },
-  );
+        threadId: scope.thread.threadId,
+        providerSessionId,
+        providerInstanceId: scope.thread.providerInstanceId,
+        endpoint,
+        authorizationHeader: `Bearer ${rawToken}`,
+        browserToolsAvailable: scope.capabilities.has("preview"),
+        capabilities: scope.capabilities,
+      },
+    };
+  });
 
   const resolve: McpSessionRegistryShape["resolve"] = Effect.fn("McpSessionRegistry.resolve", {
     attributes: routineSpan,
@@ -213,15 +217,25 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
       records: new Map(Array.from(records).filter(([, record]) => !predicate(record))),
     }));
 
+  const revokeProviderSession = Effect.fn("McpSessionRegistry.revokeProviderSession")(function* (
+    providerSessionId: string,
+  ) {
+    yield* revokeWhere((record) => record.scope.thread.providerSessionId === providerSessionId);
+  });
+
   return McpSessionRegistry.of({
-    issue,
+    issue: Effect.fn("McpSessionRegistry.issue")((request: McpCredentialRequest) =>
+      registerCredential(request),
+    ),
+    issueVaultWorker: Effect.fn("McpSessionRegistry.issueVaultWorker")(
+      (request: McpCredentialRequest) =>
+        Effect.acquireRelease(registerCredential(request, true), ({ config }) =>
+          revokeProviderSession(config.providerSessionId),
+        ),
+    ),
     resolve,
     touch,
-    revokeProviderSession: Effect.fn("McpSessionRegistry.revokeProviderSession")(
-      function* (providerSessionId) {
-        yield* revokeWhere((record) => record.scope.thread.providerSessionId === providerSessionId);
-      },
-    ),
+    revokeProviderSession,
     revokeThread: Effect.fn("McpSessionRegistry.revokeThread")(function* (threadId) {
       yield* revokeWhere((record) => record.scope.thread.threadId === threadId);
     }),

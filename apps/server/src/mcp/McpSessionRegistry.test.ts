@@ -67,18 +67,20 @@ it.effect("scopes an isolated Vault credential to its thread and revokes it with
   Effect.gen(function* () {
     const registry = yield* makeRegistry(() => 1_000);
     const threadId = ThreadId.make("thread-isolated-vault");
-    const issued = yield* registry.issue({
-      threadId,
-      providerInstanceId: ProviderInstanceId.make("codex"),
-      capabilities: new Set(["preview"]),
-      vaultOnly: true,
-    });
-    const token = issued.config.authorizationHeader.slice("Bearer ".length);
-    expect(yield* registry.resolve(token)).toMatchObject({
-      thread: { threadId, vaultOnly: true },
-      capabilities: new Set(),
-    });
-    yield* registry.revokeProviderSession(issued.config.providerSessionId);
+    const token = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const issued = yield* registry.issueVaultWorker({
+          threadId,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        });
+        const rawToken = issued.config.authorizationHeader.slice("Bearer ".length);
+        expect(yield* registry.resolve(rawToken)).toMatchObject({
+          thread: { threadId, vaultOnly: true },
+          capabilities: new Set(),
+        });
+        return rawToken;
+      }),
+    );
     expect(yield* registry.resolve(token)).toBeUndefined();
   }),
 );
