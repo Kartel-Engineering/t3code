@@ -21,11 +21,13 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { TestClock } from "effect/testing";
@@ -1355,13 +1357,17 @@ it.effect("gates feedback by its setting and binds Vault runs to the credential'
       });
       const agentToken = agentIssued.config.authorizationHeader.slice("Bearer ".length);
       const vaultThreads = ["thread-vault-first", "thread-vault-second"] as const;
+      const vaultWorkerScope = yield* Scope.fork(yield* Effect.scope);
       const vaultTokens = yield* Effect.forEach(vaultThreads, (id) =>
         registry
           .issueVaultWorker({
             threadId: ThreadId.make(id),
             providerInstanceId: ProviderInstanceId.make("codex"),
           })
-          .pipe(Effect.map(({ config }) => config.authorizationHeader.slice("Bearer ".length))),
+          .pipe(
+            Effect.provideService(Scope.Scope, vaultWorkerScope),
+            Effect.map(({ config }) => config.authorizationHeader.slice("Bearer ".length)),
+          ),
       );
       const vaultToken = vaultTokens[0]!;
       const requestedThreads: string[] = [];
@@ -1416,23 +1422,25 @@ it.effect("gates feedback by its setting and binds Vault runs to the credential'
         Layer.build,
       );
       const httpClient = yield* HttpClient.HttpClient;
+      const headersFor = (token: string) => ({
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${token}`,
+      });
+      const initialize = (token: string) =>
+        httpClient.post("/mcp", {
+          headers: headersFor(token),
+          body: HttpBody.text(
+            `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
+            "application/json",
+          ),
+        });
       const rpc = (token: string, method: string, params: object) =>
         Effect.gen(function* () {
-          const headers = {
-            accept: "application/json, text/event-stream",
-            authorization: `Bearer ${token}`,
-          };
-          const initialize = yield* httpClient.post("/mcp", {
-            headers,
-            body: HttpBody.text(
-              `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
-              "application/json",
-            ),
-          });
+          const session = yield* initialize(token);
           const response = yield* httpClient.post("/mcp", {
             headers: {
-              ...headers,
-              "mcp-session-id": initialize.headers["mcp-session-id"]!,
+              ...headersFor(token),
+              "mcp-session-id": session.headers["mcp-session-id"]!,
               "mcp-protocol-version": "2025-06-18",
             },
             body: HttpBody.text(
@@ -1511,6 +1519,24 @@ it.effect("gates feedback by its setting and binds Vault runs to the credential'
           result: { structuredContent: { status: "completed", exitCode: 0 } },
         });
       }
+
+      const session = yield* initialize(vaultToken);
+      expect(session.status).toBe(200);
+      const sessionId = session.headers["mcp-session-id"]!;
+      expect(sessionId).toBeDefined();
+      yield* Scope.close(vaultWorkerScope, Exit.void);
+      const staleCall = yield* httpClient.post("/mcp", {
+        headers: {
+          ...headersFor(vaultToken),
+          "mcp-session-id": sessionId,
+          "mcp-protocol-version": "2025-06-18",
+        },
+        body: HttpBody.text(
+          `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vault_run","arguments":{"tool":"verify","args":[],"keys":["TEST_KEY"],"requestId":"stale"}}}`,
+          "application/json",
+        ),
+      });
+      expect(staleCall.status).toBe(401);
       expect(requestedThreads).toEqual(vaultThreads);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
