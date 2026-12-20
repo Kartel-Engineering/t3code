@@ -49,7 +49,7 @@ When you upgrade an existing inventory, add `secretVariables` to each tool befor
 
 ## Connect T3 Code
 
-Set `T3CODE_VAULT_URL` to the service origin in the T3 Code server process. Set `T3CODE_VAULT_TOKEN_FILE` to a private file with the machine token. Restart the T3 Code server. Only configured servers advertise `vault_list` and `vault_run`.
+Set `T3CODE_VAULT_URL` to the service origin in the T3 Code controller process. Store the machine token as `vault-machine-token.bin` in the controller's private `secrets` directory. For an existing test setup, move the token from its `T3CODE_VAULT_TOKEN_FILE` location into that directory. Restart T3 Code. Isolated workers can use `vault_list` and `vault_run`.
 
 The T3 Code MCP handler gets the thread ID from the authenticated invocation. Vault trusts the machine token to carry that ID. A full-access agent under the T3 Code server's OS account can access that token and act as the machine.
 

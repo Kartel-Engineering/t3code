@@ -1,23 +1,23 @@
-// oxlint-disable effecttsgo/node-builtin-import -- The fixture uses a real HTTP peer and a private token file.
-import * as NodeFSP from "node:fs/promises";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Exercise the live HTTP boundary.
 import * as NodeHttp from "node:http";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
 import { layer, readVaultConfig, VaultClient } from "./VaultClient.ts";
 
 it.effect("keeps the broker credential on the configured origin and projects known fields", () =>
   Effect.gen(function* () {
-    const directory = yield* Effect.acquireRelease(
-      Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-vault-client-"))),
-      (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
-    );
-    const tokenFile = NodePath.join(directory, "token");
+    const secrets = yield* ServerSecretStore.ServerSecretStore;
     const token = "fake_test_credential".repeat(2);
     let mode: "list" | "redirect" | "denied" = "list";
     let redirected = false;
+    let requests = 0;
     const server = NodeHttp.createServer((request, response) => {
+      requests += 1;
       if (request.url === "/redirected") redirected = true;
       if (mode === "denied" || request.headers.authorization !== `Bearer ${token}`) {
         response.writeHead(403).end();
@@ -52,10 +52,9 @@ it.effect("keeps the broker credential on the configured origin and projects kno
     );
     const address = server.address();
     if (address === null || typeof address === "string") throw new Error("TCP server required");
-    yield* Effect.promise(() => NodeFSP.writeFile(tokenFile, token, { mode: 0o600 }));
+    yield* secrets.set("vault-machine-token", new TextEncoder().encode(token));
     const config = readVaultConfig({
       T3CODE_VAULT_URL: `http://127.0.0.1:${address.port}`,
-      T3CODE_VAULT_TOKEN_FILE: tokenFile,
     });
     if (config === undefined) throw new Error("Expected a loopback Vault URL");
     const list = VaultClient.use((client) => client.list({})).pipe(Effect.provide(layer(config)));
@@ -75,7 +74,19 @@ it.effect("keeps the broker credential on the configured origin and projects kno
     expect(redirected).toBe(false);
     mode = "denied";
     expect(yield* run).toEqual({ status: "denied" });
-    yield* Effect.promise(() => NodeFSP.rm(tokenFile));
+    const requestsBeforeInvalidCredential = requests;
+    yield* secrets.set("vault-machine-token", new TextEncoder().encode("invalid token"));
     expect(yield* run).toEqual({ status: "unavailable" });
-  }).pipe(Effect.scoped),
+    yield* secrets.remove("vault-machine-token");
+    expect(yield* run).toEqual({ status: "unavailable" });
+    expect(requests).toBe(requestsBeforeInvalidCredential);
+  }).pipe(
+    Effect.provide(
+      ServerSecretStore.layer.pipe(
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-vault-client-" })),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+    Effect.scoped,
+  ),
 );
