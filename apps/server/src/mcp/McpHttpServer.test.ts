@@ -1,4 +1,6 @@
 import { expect, it } from "@effect/vitest";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Inject a native bind failure in the listener test.
+import * as NodeHttp from "node:http";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -40,8 +42,10 @@ import {
   HttpClientRequest,
   HttpRouter,
   HttpServer,
+  HttpServerResponse,
 } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
+import { vi } from "vite-plus/test";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as AssetSigner from "../assets/AssetSigner.ts";
@@ -89,8 +93,6 @@ import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
-import * as VaultHandlers from "./toolkits/vault/handlers.ts";
-import { VaultToolkit } from "./toolkits/vault/tools.ts";
 
 const environmentId = EnvironmentId.make("environment-mcp-test");
 const environmentDescriptor = descriptorOf(environmentId, "MCP HTTP server test");
@@ -1354,60 +1356,46 @@ it.effect("gives outside clients an upload URL on the origin their request reach
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+const layerTestVaultListener = VaultWorkerListener.layer.pipe(
+  Layer.provide(Layer.succeed(HostProcess.Environment, { T3CODE_VAULT_URL: "http://127.0.0.1:1" })),
+);
+
+it.effect("leaves Vault unavailable on overlapping addresses and bind failures", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const controller = yield* HttpServer.HttpServer;
+      const host = (yield* HostProcess.Platform) === "linux" ? "127.0.0.17" : "::1";
+      for (const address of ["::", host]) {
+        const services = yield* Layer.build(
+          layerTestVaultListener.pipe(
+            Layer.provide(
+              Layer.succeed(HttpServer.HttpServer, {
+                ...controller,
+                address: NetAddress.inetAddressFromIpStringUnsafe(address, 12345),
+              }),
+            ),
+          ),
+        );
+        expect(Context.get(services, VaultWorkerListener.VaultWorkerListener)).toBeUndefined();
+      }
+
+      using listen = vi.spyOn(NodeHttp.Server.prototype, "listen").mockImplementationOnce(function (
+        this: NodeHttp.Server,
+      ) {
+        this.emit("error", new Error("Test Vault listener bind failure"));
+        return this;
+      });
+      const services = yield* Layer.build(layerTestVaultListener);
+      expect(listen).toHaveBeenCalledTimes(1);
+      expect(Context.get(services, VaultWorkerListener.VaultWorkerListener)).toBeUndefined();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("gates feedback by its setting and binds Vault runs to the credential's thread", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const layerVaultListener = VaultWorkerListener.layer.pipe(
-        Layer.provide(
-          Layer.succeed(HostProcess.Environment, {
-            T3CODE_VAULT_URL: "http://127.0.0.1:1",
-          }),
-        ),
-      );
-      const controller = yield* HttpServer.HttpServer;
-      const wildcard = yield* Layer.build(
-        layerVaultListener.pipe(
-          Layer.provide(
-            Layer.succeed(HttpServer.HttpServer, {
-              ...controller,
-              address: NetAddress.inetAddressFromIpStringUnsafe("::", 12345),
-            }),
-          ),
-        ),
-      );
-      expect(Context.get(wildcard, VaultWorkerListener.VaultWorkerListener)).toBeUndefined();
-
-      const listener = Context.get(
-        yield* Layer.build(layerVaultListener),
-        VaultWorkerListener.VaultWorkerListener,
-      );
-      if (listener === undefined) throw new Error("Expected a Vault listener");
-      const registryContext = yield* Layer.build(
-        layerSessionRegistry.pipe(
-          Layer.provide(Layer.succeed(VaultWorkerListener.VaultWorkerListener, listener)),
-        ),
-      );
-      const registry = Context.get(registryContext, McpSessionRegistry.McpSessionRegistry);
-      const agentIssued = yield* registry.issue({
-        threadId: ThreadId.make("thread-feedback"),
-        providerInstanceId: ProviderInstanceId.make("codex"),
-        capabilities: new Set(["orchestration"]),
-      });
-      const agentToken = agentIssued.config.authorizationHeader.slice("Bearer ".length);
       const vaultThreads = ["thread-vault-first", "thread-vault-second"] as const;
-      const vaultWorkerScope = yield* Scope.fork(yield* Effect.scope);
-      const vaultTokens = yield* Effect.forEach(vaultThreads, (id) =>
-        registry
-          .issueVaultWorker({
-            threadId: ThreadId.make(id),
-            providerInstanceId: ProviderInstanceId.make("codex"),
-          })
-          .pipe(
-            Effect.provideService(Scope.Scope, vaultWorkerScope),
-            Effect.map(({ config }) => config.authorizationHeader.slice("Bearer ".length)),
-          ),
-      );
-      const vaultToken = vaultTokens[0]!;
       const requestedThreads: string[] = [];
       const vaultFixture = Layer.succeed(VaultClient.VaultClient, {
         list: () => Effect.succeed({ status: "ok", keys: ["TEST_KEY"], sets: [] }),
@@ -1426,49 +1414,67 @@ it.effect("gates feedback by its setting and binds Vault runs to the credential'
         capabilities: new Set(["orchestration"]),
         issuedAt: 1,
       };
-      const settingsContext = yield* Layer.build(ServerSettings.layerTest());
-      const settings = Context.get(settingsContext, ServerSettings.ServerSettingsService);
-      const serverLayer = McpHttpServer.layerMcpTransport(
-        Layer.mergeAll(
-          McpHttpServer.toolkitRegistration(FeedbackToolkit, FeedbackHandlers.layer),
-          McpHttpServer.layerToolSearch,
+      const controllerRoutes = Layer.mergeAll(
+        HttpRouter.add(
+          "GET",
+          "/api/fixture",
+          Effect.succeed(HttpServerResponse.empty({ status: 204 })),
         ),
-      ).pipe(
-        Layer.provide(Layer.succeedContext(settingsContext)),
-        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
-        Layer.provide(
-          Layer.succeed(
-            Feedback.FeedbackService,
-            Feedback.FeedbackService.of({
+        McpHttpServer.layerMcpTransport(
+          Layer.mergeAll(
+            McpHttpServer.toolkitRegistration(FeedbackToolkit, FeedbackHandlers.layer),
+            McpHttpServer.layerToolSearch,
+          ),
+        ).pipe(
+          Layer.provide(
+            Layer.succeed(Feedback.FeedbackService, {
               submit: () => Effect.die("unused feedback"),
             }),
           ),
-        ),
-        Layer.provide(Layer.succeedContext(registryContext)),
-        Layer.provide(
-          Layer.succeed(McpHttpServer.McpClientAuthenticator)({
-            authenticate: (request) =>
-              Effect.succeed(
-                request.headers.authorization === "Bearer cliToken" ? cliScope : undefined,
-              ),
-          }),
+          Layer.provide(
+            Layer.succeed(McpHttpServer.McpClientAuthenticator)({
+              authenticate: (request) =>
+                Effect.succeed(
+                  request.headers.authorization === "Bearer cliToken" ? cliScope : undefined,
+                ),
+            }),
+          ),
         ),
       );
-      yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
-        Layer.build,
-      );
-      yield* HttpRouter.serve(
-        McpHttpServer.layerMcpTransport(
-          McpHttpServer.toolkitRegistration(VaultToolkit, VaultHandlers.layer),
-          { vaultOnly: true },
+      const serving = yield* Layer.build(
+        Layer.mergeAll(
+          HttpRouter.serve(controllerRoutes, { disableListenLog: true, disableLogger: true }),
+          McpHttpServer.layerVaultWorkerRoutes.pipe(Layer.provide(vaultFixture)),
         ).pipe(
-          Layer.provide(Layer.succeedContext(settingsContext)),
-          Layer.provide(Layer.succeedContext(registryContext)),
+          Layer.provideMerge(layerSessionRegistry),
+          Layer.provideMerge(layerTestVaultListener),
+          Layer.provideMerge(ServerSettings.layerTest()),
           Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
-          Layer.provide(vaultFixture),
         ),
-        { disableListenLog: true, disableLogger: true },
-      ).pipe(Layer.provide(Layer.succeed(HttpServer.HttpServer, listener.server)), Layer.build);
+      );
+      const listener = Context.get(serving, VaultWorkerListener.VaultWorkerListener);
+      if (listener === undefined) throw new Error("Expected a Vault listener");
+      const settings = Context.get(serving, ServerSettings.ServerSettingsService);
+      const registry = Context.get(serving, McpSessionRegistry.McpSessionRegistry);
+      const agentIssued = yield* registry.issue({
+        threadId: ThreadId.make("thread-feedback"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        capabilities: new Set(["orchestration"]),
+      });
+      const agentToken = agentIssued.config.authorizationHeader.slice("Bearer ".length);
+      const vaultWorkerScope = yield* Scope.fork(yield* Effect.scope);
+      const vaultTokens = yield* Effect.forEach(vaultThreads, (id) =>
+        registry
+          .issueVaultWorker({
+            threadId: ThreadId.make(id),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          })
+          .pipe(
+            Effect.provideService(Scope.Scope, vaultWorkerScope),
+            Effect.map(({ config }) => config.authorizationHeader.slice("Bearer ".length)),
+          ),
+      );
+      const vaultToken = vaultTokens[0]!;
       const httpClient = yield* HttpClient.HttpClient;
       const vaultHttpClient = HttpClient.mapRequest(
         Context.get(yield* Layer.build(FetchHttpClient.layer), HttpClient.HttpClient),
@@ -1478,6 +1484,10 @@ it.effect("gates feedback by its setting and binds Vault runs to the credential'
         accept: "application/json, text/event-stream",
         authorization: `Bearer ${token}`,
       });
+      expect((yield* httpClient.get("/api/fixture")).status).toBe(204);
+      expect(
+        (yield* vaultHttpClient.get("/api/fixture", { headers: headersFor(vaultToken) })).status,
+      ).toBe(404);
       const initialize = (token: string, client = httpClient) =>
         client.post("/mcp", {
           headers: headersFor(token),

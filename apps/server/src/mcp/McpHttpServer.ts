@@ -12,7 +12,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
@@ -95,7 +94,6 @@ import { EnvironmentToolkit } from "./toolkits/environment/tools.ts";
 import * as EnvironmentHandlers from "./toolkits/environment/handlers.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 import * as ThemeHandlers from "./toolkits/theme/handlers.ts";
-import * as VaultClient from "../vault/VaultClient.ts";
 import { VaultWorkerListener } from "../vault/VaultWorkerListener.ts";
 import * as VaultHandlers from "./toolkits/vault/handlers.ts";
 import { VaultToolkit } from "./toolkits/vault/tools.ts";
@@ -1671,16 +1669,7 @@ const layerThemeToolkit = servedToolkitRegistration(ThemeToolkit, ThemeHandlers.
   Layer.provide(ThreadCommandExecutor.layer),
 );
 
-const layerVaultToolkit = Layer.unwrap(
-  Effect.gen(function* () {
-    const config = VaultClient.readVaultConfig(yield* HostProcess.Environment);
-    return config === undefined
-      ? Layer.empty
-      : servedToolkitRegistration(VaultToolkit, VaultHandlers.layer).pipe(
-          Layer.provide(VaultClient.layer(config)),
-        );
-  }),
-);
+const layerVaultToolkit = servedToolkitRegistration(VaultToolkit, VaultHandlers.layer);
 
 // Only the unreleased Nitro app can place these widgets, so agents see the tools behind a flag.
 const layerHomeWidgetToolkit = Layer.unwrap(

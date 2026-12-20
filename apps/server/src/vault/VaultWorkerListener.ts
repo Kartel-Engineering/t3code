@@ -9,6 +9,11 @@ import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 
 import { MCP_HTTP_PATH } from "../httpCors.ts";
+import {
+  guardHttpResponseWriteErrors,
+  keepIdleConnections,
+  rejectRequestsUntilServing,
+} from "../httpResponseErrorGuard.ts";
 import { readVaultConfig } from "./VaultClient.ts";
 
 export const VaultWorkerListener = Context.Reference<
@@ -44,8 +49,18 @@ export const layer = Layer.unwrap(
         };
       }),
     ).pipe(
-      Layer.provide(NodeHttpServer.layer(NodeHttp.createServer, { host, port: 0 })),
-      Layer.catch(() => Layer.effectDiscard(Effect.logWarning("Vault MCP listener unavailable"))),
+      Layer.provide(
+        NodeHttpServer.layer(
+          () =>
+            rejectRequestsUntilServing(
+              keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
+            ),
+          { host, port: 0, gracefulShutdownTimeout: 0 },
+        ),
+      ),
+      Layer.catch((cause) =>
+        Layer.effectDiscard(Effect.logWarning("Vault MCP listener unavailable", { cause })),
+      ),
     );
   }),
 );
