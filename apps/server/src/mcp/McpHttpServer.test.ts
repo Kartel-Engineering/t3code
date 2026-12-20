@@ -15,6 +15,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as Context from "effect/Context";
@@ -32,7 +33,14 @@ import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { TestClock } from "effect/testing";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
-import { HttpBody, HttpClient, HttpClientRequest, HttpRouter, HttpServer } from "effect/http";
+import {
+  FetchHttpClient,
+  HttpBody,
+  HttpClient,
+  HttpClientRequest,
+  HttpRouter,
+  HttpServer,
+} from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
@@ -63,6 +71,7 @@ import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReview
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as VaultClient from "../vault/VaultClient.ts";
+import * as VaultWorkerListener from "../vault/VaultWorkerListener.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
@@ -1348,7 +1357,36 @@ it.effect("gives outside clients an upload URL on the origin their request reach
 it.effect("gates feedback by its setting and binds Vault runs to the credential's thread", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const registryContext = yield* Layer.build(layerSessionRegistry);
+      const layerVaultListener = VaultWorkerListener.layer.pipe(
+        Layer.provide(
+          Layer.succeed(HostProcess.Environment, {
+            T3CODE_VAULT_URL: "http://127.0.0.1:1",
+          }),
+        ),
+      );
+      const controller = yield* HttpServer.HttpServer;
+      const wildcard = yield* Layer.build(
+        layerVaultListener.pipe(
+          Layer.provide(
+            Layer.succeed(HttpServer.HttpServer, {
+              ...controller,
+              address: NetAddress.inetAddressFromIpStringUnsafe("::", 12345),
+            }),
+          ),
+        ),
+      );
+      expect(Context.get(wildcard, VaultWorkerListener.VaultWorkerListener)).toBeUndefined();
+
+      const listener = Context.get(
+        yield* Layer.build(layerVaultListener),
+        VaultWorkerListener.VaultWorkerListener,
+      );
+      if (listener === undefined) throw new Error("Expected a Vault listener");
+      const registryContext = yield* Layer.build(
+        layerSessionRegistry.pipe(
+          Layer.provide(Layer.succeed(VaultWorkerListener.VaultWorkerListener, listener)),
+        ),
+      );
       const registry = Context.get(registryContext, McpSessionRegistry.McpSessionRegistry);
       const agentIssued = yield* registry.issue({
         threadId: ThreadId.make("thread-feedback"),
@@ -1393,13 +1431,11 @@ it.effect("gates feedback by its setting and binds Vault runs to the credential'
       const serverLayer = McpHttpServer.layerMcpTransport(
         Layer.mergeAll(
           McpHttpServer.toolkitRegistration(FeedbackToolkit, FeedbackHandlers.layer),
-          McpHttpServer.toolkitRegistration(VaultToolkit, VaultHandlers.layer),
           McpHttpServer.layerToolSearch,
         ),
       ).pipe(
         Layer.provide(Layer.succeedContext(settingsContext)),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
-        Layer.provide(vaultFixture),
         Layer.provide(
           Layer.succeed(
             Feedback.FeedbackService,
@@ -1421,23 +1457,39 @@ it.effect("gates feedback by its setting and binds Vault runs to the credential'
       yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
         Layer.build,
       );
+      yield* HttpRouter.serve(
+        McpHttpServer.layerMcpTransport(
+          McpHttpServer.toolkitRegistration(VaultToolkit, VaultHandlers.layer),
+          { vaultOnly: true },
+        ).pipe(
+          Layer.provide(Layer.succeedContext(settingsContext)),
+          Layer.provide(Layer.succeedContext(registryContext)),
+          Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(vaultFixture),
+        ),
+        { disableListenLog: true, disableLogger: true },
+      ).pipe(Layer.provide(Layer.succeed(HttpServer.HttpServer, listener.server)), Layer.build);
       const httpClient = yield* HttpClient.HttpClient;
+      const vaultHttpClient = HttpClient.mapRequest(
+        Context.get(yield* Layer.build(FetchHttpClient.layer), HttpClient.HttpClient),
+        HttpClientRequest.prependUrl(new URL(listener.endpoint).origin),
+      );
       const headersFor = (token: string) => ({
         accept: "application/json, text/event-stream",
         authorization: `Bearer ${token}`,
       });
-      const initialize = (token: string) =>
-        httpClient.post("/mcp", {
+      const initialize = (token: string, client = httpClient) =>
+        client.post("/mcp", {
           headers: headersFor(token),
           body: HttpBody.text(
             `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
             "application/json",
           ),
         });
-      const rpc = (token: string, method: string, params: object) =>
+      const rpc = (token: string, method: string, params: object, client = httpClient) =>
         Effect.gen(function* () {
-          const session = yield* initialize(token);
-          const response = yield* httpClient.post("/mcp", {
+          const session = yield* initialize(token, client);
+          const response = yield* client.post("/mcp", {
             headers: {
               ...headersFor(token),
               "mcp-session-id": session.headers["mcp-session-id"]!,
@@ -1465,8 +1517,8 @@ it.effect("gates feedback by its setting and binds Vault runs to the credential'
             readonly error?: unknown;
           };
         });
-      const listed = (token: string) =>
-        rpc(token, "tools/list", {}).pipe(
+      const listed = (token: string, client = httpClient) =>
+        rpc(token, "tools/list", {}, client).pipe(
           Effect.map((body) => body.result?.tools?.map((tool) => tool.name)),
         );
       // Only provider sessions can search.
@@ -1476,11 +1528,16 @@ it.effect("gates feedback by its setting and binds Vault runs to the credential'
       }).pipe(
         Effect.map((body) => body.result?.structuredContent?.tools?.map((tool) => tool.name)),
       );
-      const report = (token: string) =>
-        rpc(token, "tools/call", {
-          name: "t3_feedback",
-          arguments: { kind: "bug", subject: "", expected: "a", actual: "b", workaround: "" },
-        });
+      const report = (token: string, client = httpClient) =>
+        rpc(
+          token,
+          "tools/call",
+          {
+            name: "t3_feedback",
+            arguments: { kind: "bug", subject: "", expected: "a", actual: "b", workaround: "" },
+          },
+          client,
+        );
 
       expect(yield* found).toEqual([]);
       for (const token of [agentToken, "cliToken"]) {
@@ -1501,31 +1558,45 @@ it.effect("gates feedback by its setting and binds Vault runs to the credential'
           error: { code: -32602, message: "Tool 'vault_list' not found" },
         });
       }
-      expect(yield* listed(vaultToken)).toEqual(["vault_list", "vault_run"]);
+      expect((yield* initialize(vaultToken)).status).toBe(401);
+      for (const token of [agentToken, "cliToken"]) {
+        expect((yield* initialize(token, vaultHttpClient)).status).toBe(401);
+      }
+      expect(yield* listed(vaultToken, vaultHttpClient)).toEqual(["vault_list", "vault_run"]);
       expect(
-        yield* rpc(vaultToken, "tools/call", { name: "vault_list", arguments: {} }),
+        yield* rpc(
+          vaultToken,
+          "tools/call",
+          { name: "vault_list", arguments: {} },
+          vaultHttpClient,
+        ),
       ).toMatchObject({
         result: { structuredContent: { status: "ok", keys: ["TEST_KEY"], sets: [] } },
       });
-      expect(yield* report(vaultToken)).toMatchObject({
+      expect(yield* report(vaultToken, vaultHttpClient)).toMatchObject({
         error: { code: -32602, message: "Tool 't3_feedback' not found" },
       });
       for (const token of vaultTokens) {
-        const body = yield* rpc(token, "tools/call", {
-          name: "vault_run",
-          arguments: { tool: "verify", args: [], keys: ["TEST_KEY"], requestId: "verify" },
-        });
+        const body = yield* rpc(
+          token,
+          "tools/call",
+          {
+            name: "vault_run",
+            arguments: { tool: "verify", args: [], keys: ["TEST_KEY"], requestId: "verify" },
+          },
+          vaultHttpClient,
+        );
         expect(body).toMatchObject({
           result: { structuredContent: { status: "completed", exitCode: 0 } },
         });
       }
 
-      const session = yield* initialize(vaultToken);
+      const session = yield* initialize(vaultToken, vaultHttpClient);
       expect(session.status).toBe(200);
       const sessionId = session.headers["mcp-session-id"]!;
       expect(sessionId).toBeDefined();
       yield* Scope.close(vaultWorkerScope, Exit.void);
-      const staleCall = yield* httpClient.post("/mcp", {
+      const staleCall = yield* vaultHttpClient.post("/mcp", {
         headers: {
           ...headersFor(vaultToken),
           "mcp-session-id": sessionId,

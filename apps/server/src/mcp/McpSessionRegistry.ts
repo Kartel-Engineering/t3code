@@ -11,6 +11,8 @@ import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { VaultUnavailable } from "../vault/VaultClient.ts";
+import { VaultWorkerListener } from "../vault/VaultWorkerListener.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -33,7 +35,7 @@ export interface McpSessionRegistryShape {
   /** Acquire after the launcher establishes the worker's OS boundary. */
   readonly issueVaultWorker: (
     request: Pick<McpCredentialRequest, "threadId" | "providerInstanceId">,
-  ) => Effect.Effect<McpIssuedCredential, never, Scope.Scope>;
+  ) => Effect.Effect<McpIssuedCredential, VaultUnavailable, Scope.Scope>;
   readonly resolve: (
     rawToken: string,
   ) => Effect.Effect<McpInvocationContext.McpThreadInvocationScope | undefined>;
@@ -101,6 +103,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const environmentId = yield* environment.getEnvironmentId;
   const httpServer = yield* HttpServer.HttpServer;
+  const vaultListener = yield* VaultWorkerListener;
   const state = yield* SynchronizedRef.make<RegistryState>({ records: new Map() });
   const { now } = options;
   const currentAliveMark: Effect.Effect<AliveMark> = now
@@ -127,13 +130,14 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   // Registration shares the issuance span.
   const registerCredential = Effect.fnUntraced(function* (
     request: McpCredentialRequest,
-    vaultOnly = false,
+    vaultEndpoint?: string,
   ) {
     const issuedAlive = yield* currentAliveMark;
     const providerSessionId = yield* random.uuidV4();
     const rawToken = yield* random.randomBytes(32).pipe(Effect.map(tokenFromBytes), Effect.orDie);
     const tokenHash = yield* hashToken(rawToken);
     const browserToolsAvailable = request.browserToolsAvailable ?? true;
+    const vaultOnly = vaultEndpoint !== undefined;
     const scope: McpInvocationContext.McpThreadInvocationScope = {
       environmentId,
       requestNamespace: providerSessionId,
@@ -169,7 +173,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         threadId: scope.thread.threadId,
         providerSessionId,
         providerInstanceId: scope.thread.providerInstanceId,
-        endpoint,
+        endpoint: vaultEndpoint ?? endpoint,
         authorizationHeader: `Bearer ${rawToken}`,
         browserToolsAvailable: scope.capabilities.has("preview"),
         capabilities: scope.capabilities,
@@ -227,12 +231,15 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
     issue: Effect.fn("McpSessionRegistry.issue")((request: McpCredentialRequest) =>
       registerCredential(request),
     ),
-    issueVaultWorker: Effect.fn("McpSessionRegistry.issueVaultWorker")(
-      (request: McpCredentialRequest) =>
-        Effect.acquireRelease(registerCredential(request, true), ({ config }) =>
-          revokeProviderSession(config.providerSessionId),
-        ),
-    ),
+    issueVaultWorker: Effect.fn("McpSessionRegistry.issueVaultWorker")(function* (
+      request: Pick<McpCredentialRequest, "threadId" | "providerInstanceId">,
+    ) {
+      if (vaultListener === undefined) return yield* new VaultUnavailable();
+      return yield* Effect.acquireRelease(
+        registerCredential(request, vaultListener.endpoint),
+        ({ config }) => revokeProviderSession(config.providerSessionId),
+      );
+    }),
     resolve,
     touch,
     revokeProviderSession,
