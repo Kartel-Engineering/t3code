@@ -9,6 +9,7 @@ import * as NetAddress from "effect/net/NetAddress";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { VaultWorkerListener } from "../vault/VaultWorkerListener.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 
 const environmentId = EnvironmentId.make("environment-1");
@@ -60,6 +61,38 @@ it.effect("stores only a token hash, resolves the bearer token, and revokes by t
     expect(yield* registry.resolve(token)).toBeUndefined();
 
     timestamp += 2_000;
+  }),
+);
+
+it.effect("scopes an isolated Vault credential to its thread and revokes it with the worker", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread-isolated-vault");
+    const request = { threadId, providerInstanceId: ProviderInstanceId.make("codex") };
+    const ordinary = yield* makeRegistry(() => 1_000);
+    expect(
+      yield* Effect.scoped(ordinary.issueVaultWorker(request)).pipe(Effect.flip),
+    ).toMatchObject({ _tag: "VaultUnavailable" });
+
+    const endpoint = "http://[::1]:43124/mcp";
+    const registry = yield* makeRegistry(() => 1_000).pipe(
+      Effect.provideService(VaultWorkerListener, {
+        server: makeFakeHttpServer("::1", 43124),
+        endpoint,
+      }),
+    );
+    const token = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const issued = yield* registry.issueVaultWorker(request);
+        expect(issued.config.endpoint).toBe(endpoint);
+        const rawToken = issued.config.authorizationHeader.slice("Bearer ".length);
+        expect(yield* registry.resolve(rawToken)).toMatchObject({
+          thread: { threadId, vaultOnly: true },
+          capabilities: new Set(),
+        });
+        return rawToken;
+      }),
+    );
+    expect(yield* registry.resolve(token)).toBeUndefined();
   }),
 );
 

@@ -1574,6 +1574,14 @@ export function summarizeT3ToolCalls(
           );
       break;
     }
+    case "vault-list": {
+      label = resolve(msg("Vault key lookup"));
+      break;
+    }
+    case "vault-run": {
+      label = resolve(msg("Vault tool request"));
+      break;
+    }
     case "theme-read": {
       const count = selected.length;
       label = done

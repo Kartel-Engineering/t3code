@@ -2,6 +2,7 @@ import type { EnvironmentId, SecretProviderConfig, SecretProviderId } from "@t3t
 import { PlusIcon } from "lucide-react";
 import { useState } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
+import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
 
 import { useEnvironmentSettings, useUpdateEnvironmentSettings } from "../../hooks/useSettings";
 import type { EnvironmentPresentation } from "../../state/environments";
@@ -93,6 +94,15 @@ function EnvironmentSecretProviders({
     }),
   });
   const readOnly = access.kind !== "editable" || projectScoped;
+  const showProviders = hasFeatureFlag(environment.serverConfig, "secretProviders");
+  const vaultUrl = environment.serverConfig?.vaultUrl;
+  // Cross-environment settings are remote inputs. A link never uses a script URL.
+  const vault = vaultUrl !== undefined && URL.canParse(vaultUrl) ? new URL(vaultUrl) : null;
+  const vaultHref =
+    vault?.protocol === "https:" ||
+    (vault?.protocol === "http:" && (vault.hostname === "127.0.0.1" || vault.hostname === "[::1]"))
+      ? vault.origin
+      : undefined;
   const providers = useEnvironmentSettings(environmentId, (settings) => settings.secretProviders);
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
   const [dialog, setDialog] = useState<
@@ -109,7 +119,7 @@ function EnvironmentSecretProviders({
       <SettingsSection
         {...setting("secret-providers")}
         headerAction={
-          !readOnly ? (
+          !readOnly && showProviders ? (
             <Button size="xs" variant="outline" onClick={() => setDialog({ mode: "add" })}>
               <PlusIcon className="size-3" aria-hidden />
               <T>Add provider</T>
@@ -122,7 +132,21 @@ function EnvironmentSecretProviders({
             <T>Environment-wide setting. Select an environment to change it.</T>
           </p>
         ) : null}
-        {entries.length === 0 ? (
+        {!readOnly && vaultHref ? (
+          <SettingsRow
+            title={gt`Vault`}
+            control={
+              <Button
+                size="xs"
+                variant="outline"
+                render={<a href={vaultHref} target="_blank" rel="noopener noreferrer" />}
+              >
+                <T>Open access matrix</T>
+              </Button>
+            }
+          />
+        ) : null}
+        {!showProviders ? null : entries.length === 0 ? (
           <SettingsRow
             title={gt`No secret providers configured.`}
             description={gt`Add a 1Password account, then pick it as the source of a provider variable.`}
@@ -187,7 +211,10 @@ function EnvironmentSecretProviders({
           })
         )}
       </SettingsSection>
-      {dialog !== null && !readOnly && (dialog.mode === "add" || editing !== undefined) ? (
+      {showProviders &&
+      dialog !== null &&
+      !readOnly &&
+      (dialog.mode === "add" || editing !== undefined) ? (
         <SecretProviderDialog
           onClose={() => setDialog(null)}
           environmentId={environmentId}

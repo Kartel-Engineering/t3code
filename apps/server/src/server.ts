@@ -178,6 +178,8 @@ import * as TaskFolderStore from "./workspace/TaskFolderStore.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
+import * as VaultClient from "./vault/VaultClient.ts";
+import * as VaultWorkerListener from "./vault/VaultWorkerListener.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as VcsAutomaticFetchInterval from "./vcs/VcsAutomaticFetchInterval.ts";
 import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
@@ -988,6 +990,15 @@ const layerCommandReadiness = HttpRouter.middleware(
   { global: true },
 );
 
+const layerVaultWorkerRoutes = Layer.unwrap(
+  Effect.gen(function* () {
+    const config = VaultClient.readVaultConfig(yield* HostProcess.Environment);
+    return config === undefined
+      ? Layer.empty
+      : McpHttpServer.layerVaultWorkerRoutes.pipe(Layer.provide(VaultClient.layer(config)));
+  }),
+);
+
 const layerMakeRoutes = Layer.mergeAll(
   Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
@@ -1459,6 +1470,7 @@ const layerMakeServer = Layer.unwrap(
       // Discard unused forks before runtime shutdown closes the provider connections.
       layerBackgroundCompactionWorker,
       layerRoutes,
+      layerVaultWorkerRoutes,
       layerHttpListening,
       layerDesktopReadySignal,
       layerRuntimeState.pipe(Layer.provide(layerLauncher)),
@@ -1480,6 +1492,7 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(AgentMcpServers.layer.pipe(Layer.provide(layerServerSettings))),
       Layer.provideMerge(McpServerIcons.layer),
       Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
+      Layer.provide(VaultWorkerListener.layer),
       Layer.provide(layerActivation),
       Layer.provideMerge(
         RelayTracing.layerServerRelayBroker.pipe(Layer.provide(ManagedPolicy.layer)),

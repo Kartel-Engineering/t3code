@@ -20,7 +20,13 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import type * as Types from "effect/Types";
 import { AiError, McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
-import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import {
+  HttpBody,
+  HttpRouter,
+  HttpServer,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
 import {
   AuthSessionId,
   DeviceToolError,
@@ -88,6 +94,9 @@ import { EnvironmentToolkit } from "./toolkits/environment/tools.ts";
 import * as EnvironmentHandlers from "./toolkits/environment/handlers.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 import * as ThemeHandlers from "./toolkits/theme/handlers.ts";
+import { VaultWorkerListener } from "../vault/VaultWorkerListener.ts";
+import * as VaultHandlers from "./toolkits/vault/handlers.ts";
+import { VaultToolkit } from "./toolkits/vault/tools.ts";
 import { HomeWidgetToolkit } from "./toolkits/homeWidgets/tools.ts";
 import * as HomeWidgetHandlers from "./toolkits/homeWidgets/handlers.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
@@ -324,9 +333,11 @@ const withLinkLabel = (
 const FORGE_LOOKUP_WAIT = Duration.seconds(1);
 const FORGE_LOOKUP_WAIT_NANOS = Duration.toNanosUnsafe(FORGE_LOOKUP_WAIT);
 
-const makeMcpAuthMiddleware = Effect.gen(function* () {
+const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(function* (
+  vaultOnly: boolean,
+) {
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
-  const clients = yield* Effect.serviceOption(McpClientAuthenticator);
+  const clients = vaultOnly ? Option.none() : yield* Effect.serviceOption(McpClientAuthenticator);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimeModeCeiling = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
   const linksDisabled = managedCapabilityDenial(serverSettings.managedPolicy, "linkedEnvironments");
@@ -446,16 +457,18 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       (Option.isSome(clients) && token.length > 0
         ? yield* clients.value.authenticate(request)
         : undefined);
-    if (!invocation) {
+    if (!invocation || (invocation.thread?.vaultOnly === true) !== vaultOnly) {
       yield* Effect.logWarning("rejected MCP request with an unusable credential", {
         reason:
-          authorization === undefined
-            ? "missing_authorization_header"
-            : authorization.split(" ", 1)[0]?.toLowerCase() !== "bearer"
-              ? "unsupported_scheme"
-              : token.length === 0
-                ? "missing_bearer_token"
-                : "unknown_or_expired_token",
+          invocation !== undefined
+            ? "wrong_credential_transport"
+            : authorization === undefined
+              ? "missing_authorization_header"
+              : authorization.split(" ", 1)[0]?.toLowerCase() !== "bearer"
+                ? "unsupported_scheme"
+                : token.length === 0
+                  ? "missing_bearer_token"
+                  : "unknown_or_expired_token",
       });
       return unauthorized({
         request,
@@ -475,7 +488,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     }
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
-      limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
+      limited.thread === undefined || limited.thread.vaultOnly === true
+        ? undefined
+        : yield* lookupForge(limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
@@ -516,11 +531,12 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       ),
     );
   }) satisfies McpAuthMiddleware;
-}).pipe(Effect.withSpan("McpHttpServer.makeAuthMiddleware"));
+});
 
-const layerMcpAuthMiddleware = HttpRouter.middleware<{
-  provides: McpInvocationContext.McpInvocationContext;
-}>()(makeMcpAuthMiddleware).layer;
+const layerMcpAuthMiddleware = (vaultOnly: boolean) =>
+  HttpRouter.middleware<{ provides: McpInvocationContext.McpInvocationContext }>()(
+    makeMcpAuthMiddleware(vaultOnly),
+  ).layer;
 
 /** Claude Code spills oversized results to files, losing locators; bound both text and its preferred structuredContent. */
 export const MAX_SNAPSHOT_TEXT_BYTES = 20_000;
@@ -1653,6 +1669,8 @@ const layerThemeToolkit = servedToolkitRegistration(ThemeToolkit, ThemeHandlers.
   Layer.provide(ThreadCommandExecutor.layer),
 );
 
+const layerVaultToolkit = servedToolkitRegistration(VaultToolkit, VaultHandlers.layer);
+
 // Only the unreleased Nitro app can place these widgets, so agents see the tools behind a flag.
 const layerHomeWidgetToolkit = Layer.unwrap(
   Effect.map(Effect.serviceOption(FeatureFlags.FeatureFlags), (flags) =>
@@ -1727,15 +1745,43 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
-export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
+const layerVaultVisibility = McpServer.visibility(
+  ({ method, target }: McpServer.MiddlewareOptions) =>
+    Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+      Effect.map((scope) => {
+        const vaultTool =
+          (method === "tools/list" || method === "tools/call") &&
+          Object.hasOwn(VaultToolkit.tools, target);
+        const vaultOnly = Option.getOrUndefined(scope)?.thread?.vaultOnly === true;
+        return vaultOnly ? vaultTool : !vaultTool;
+      }),
+    ),
+  { global: true },
+);
+
+export const layerMcpTransport = <RA, RE, RR>(
+  registrations: Layer.Layer<RA, RE, RR>,
+  options?: { readonly vaultOnly: true },
+) =>
   McpServer.layerHttp({
     name: "T3 Code",
     version: packageJson.version,
     path: MCP_HTTP_PATH,
     protocols: mcpProtocols,
     allowSessionTermination: true,
-    registrations,
-  }).pipe(Layer.provide(layerMcpAuthMiddleware));
+    registrations: Layer.mergeAll(registrations, layerVaultVisibility),
+  }).pipe(Layer.provide(layerMcpAuthMiddleware(options?.vaultOnly === true)));
+
+export const layerVaultWorkerRoutes = Layer.unwrap(
+  Effect.gen(function* () {
+    const listener = yield* VaultWorkerListener;
+    if (listener === undefined) return Layer.empty;
+    return HttpRouter.serve(layerMcpTransport(layerVaultToolkit, { vaultOnly: true }), {
+      disableListenLog: true,
+      disableLogger: true,
+    }).pipe(Layer.provide(Layer.succeed(HttpServer.HttpServer, listener.server)));
+  }),
+);
 
 /** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
 export const layerTools = Layer.mergeAll(
@@ -1956,6 +2002,7 @@ const layerDeferredListing = McpServer.visibility(
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      if (Option.getOrUndefined(scope)?.thread?.vaultOnly === true) return true;
       const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
       if (
         providerSessionId !== undefined &&

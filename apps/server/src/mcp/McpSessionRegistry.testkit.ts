@@ -19,6 +19,7 @@ export const layer = Layer.succeed(
           browserToolsAvailable: true,
         },
       }),
+    issueVaultWorker: () => Effect.die("unused"),
     resolve: () => Effect.undefined,
     touch: () => Effect.void,
     revokeProviderSession: () => Effect.void,
